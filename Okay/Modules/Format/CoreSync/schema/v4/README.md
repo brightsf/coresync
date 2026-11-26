@@ -45,9 +45,12 @@ golden). Копия golden для тестов модуля: `tests/Modules/Form
   `apiVersion() === 1`, `schemaReady() === true` (`Core/FilterSeoCapability.php`). Номер версии модуля
   не проверяется. Модуль сняли: способность пропадает со следующим describe, записи обмена в его
   таблицах остаются.
-- Манифест: ключ `filter_seo` ровно `{"version":"1.0.0"}` допустим только в V5 `full` и только при
-  заявленной способности; тогда в `files` по одной обычной ndjson-записи `filter-landings.ndjson.gz`
-  и `filter-meta.ndjson.gz`. Без ключа этих файлов быть не должно. Иначе манифест отвергается.
+- Манифест: ключ `filter_seo` ровно `{"version":"1.0.0"}` допустим только в V5 `full`; тогда в
+  `files` по одной обычной ndjson-записи `filter-landings.ndjson.gz` и `filter-meta.ndjson.gz`. Без
+  ключа этих файлов быть не должно. Иначе манифест отвергается. Если SeoFilter выключили или его
+  схема не готова после describe, снимок не отвергается: остальное применяется, а блок отчитывается
+  `failed` = rows каждого файла и одним `write_failed` на файл с `ref: "seofilter_unavailable"`, свои
+  записи не трогаются.
 - Применение (`Core/Apply/FilterSeoApplier.php`) идёт в full V5 после товаров и редиректов, пишет
   только через ExchangeApi. Своя запись = строка карты `filter_landing` / `filter_meta` (ключ =
   `external_id` строки). В `applied_hash` строки карты лежит отпечаток: хэш строки плюс переведённые

@@ -481,6 +481,43 @@ class FilterSeoApplyTest extends TestCase
         $this->assertContains(['file' => 'meta', 'external_id' => '7', 'code' => 'write_failed', 'ref' => 'write_failed'], $block['issues']);
     }
 
+    /**
+     * Решение p11: SeoFilter выключен или schemaReady() = false после describe. Снимок не отвергается,
+     * ни одна строка не применяется, свои записи не тронуты, failed = rows каждого файла, по одному
+     * write_failed на файл с ref seofilter_unavailable.
+     */
+    public function testUnavailableSeoFilterFailsBlockButNotSnapshot(): void
+    {
+        $env = $this->env();
+        $this->stage('full');
+        $this->runApply($env, $this->manifest('full'));
+        $landings = $this->api->landings;
+        $metas = $this->api->metas;
+        $writes = $this->api->writes;
+        $this->api->schemaReady = false;
+
+        [$status, $stats] = $this->runApply($env, $this->manifest('full'));
+
+        $block = $stats->toArray()['filter_seo'];
+        $this->assertSame(Contract::STATUS_APPLIED, $status);
+        $this->assertSame(['received' => 5, 'created' => 0, 'updated' => 0, 'unchanged' => 0, 'adopted' => 0,
+            'disabled' => 0, 'skipped' => 0, 'failed' => 5, 'deleted' => 0, 'released' => 0], $block['landings']);
+        $this->assertSame(5, $block['meta']['failed']);
+        $this->assertSame([
+            ['file' => 'landings', 'external_id' => null, 'code' => 'write_failed', 'ref' => 'seofilter_unavailable'],
+            ['file' => 'meta', 'external_id' => null, 'code' => 'write_failed', 'ref' => 'seofilter_unavailable'],
+        ], $block['issues']);
+        $this->assertSame($landings, $this->api->landings);
+        $this->assertSame($metas, $this->api->metas);
+        $this->assertSame($writes, $this->api->writes);
+
+        // Пустые файлы при недоступном модуле тоже не удаляют свои записи.
+        $this->stage('empty');
+        [, $stats] = $this->runApply($env, $this->manifest('empty'));
+        $this->assertSame(0, $stats->toArray()['filter_seo']['landings']['deleted']);
+        $this->assertSame($landings, $this->api->landings);
+    }
+
     /** Любое исключение внутри блока (сайт не отдал языки) ловится: блок failed, прогон applied. */
     public function testUnexpectedErrorInsideBlockIsContained(): void
     {

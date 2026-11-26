@@ -93,10 +93,7 @@ return [
     ],
     ManifestValidator::class => [
         'class' => ManifestValidator::class,
-        'arguments' => [
-            null,
-            new SR(FilterSeoCapability::class),
-        ],
+        'arguments' => [],
     ],
     ProductContentLanguageCatalog::class => [
         'class' => ProductContentLanguageCatalog::class,

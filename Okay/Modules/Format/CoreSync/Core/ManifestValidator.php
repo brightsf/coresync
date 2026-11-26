@@ -18,12 +18,8 @@ class ManifestValidator
     /** @var array<int, array<string, mixed>> */
     private $manifestSchemas = [];
 
-    /** @var FilterSeoCapability|null null: ключ filter_seo не пускается никогда */
-    private $filterSeoCapability;
-
-    public function __construct(?string $schemaDir = null, ?FilterSeoCapability $filterSeoCapability = null)
+    public function __construct(?string $schemaDir = null)
     {
-        $this->filterSeoCapability = $filterSeoCapability;
         $v1 = $schemaDir ?? dirname(__DIR__) . '/schema/v1';
         $this->schemaDirs = [
             1 => $v1,
@@ -369,9 +365,11 @@ class ManifestValidator
 
     /**
      * filter_seo 1.0.0 (контракт b2bCRM docs/contracts/satellite/filter-seo/v1, раздел 2): ключ ровно
-     * {"version":"1.0.0"} только в V5 full и только при заявленной сайтом способности; тогда в files
+     * {"version":"1.0.0"} только в V5 full; тогда в files
      * ровно по одной обычной записи filter-landings.ndjson.gz и filter-meta.ndjson.gz. Без ключа
-     * этих файлов в пакете быть не должно.
+     * этих файлов в пакете быть не должно. Готовность SeoFilter здесь не проверяется (решение
+     * планировщика p11): модуль, выключенный после describe, не роняет снимок, FilterSeoApplier
+     * отчитается failed по обоим файлам с ref seofilter_unavailable.
      *
      * @param array<string, mixed> $manifest
      */
@@ -396,9 +394,6 @@ class ManifestValidator
         }
         if ($major !== 5 || ($manifest['sync_mode'] ?? null) !== Contract::SYNC_MODE_FULL) {
             throw new ManifestException('filter_seo допустим только в снимке V5 full');
-        }
-        if ($this->filterSeoCapability === null || !$this->filterSeoCapability->declared()) {
-            throw new ManifestException('filter_seo: способность не заявлена сайтом');
         }
         $value = $manifest[Contract::MANIFEST_FILTER_SEO_KEY];
         if (!is_array($value) || array_keys($value) !== ['version'] || $value['version'] !== Contract::FILTER_SEO_VERSION) {

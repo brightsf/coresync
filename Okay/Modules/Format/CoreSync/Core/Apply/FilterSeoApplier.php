@@ -25,6 +25,7 @@ use Psr\Log\LoggerInterface;
 class FilterSeoApplier
 {
     const MAP_ADOPTED = 'adopted';
+    const REF_SEOFILTER_UNAVAILABLE = 'seofilter_unavailable';
     const REASON_NOT_FOUND = 'not_found';
     const REASON_SLUG_TAKEN_BY_CATEGORY = 'slug_taken_by_category';
     const REASON_FEATURE_NOT_FILTERABLE = 'feature_not_filterable';
@@ -84,22 +85,27 @@ class FilterSeoApplier
         $this->api = $this->capability->api();
 
         $this->languages = [];
-        try {
-            $this->languages = $this->site->languages();
-        } catch (\Throwable $e) {
-            $this->api = null;
-            $this->error('CoreSync filter_seo: языки сайта не прочитались: ' . $e->getMessage());
-        }
+        $unavailable = null;
         if ($this->api === null) {
-            // Модуль сняли между проверкой манифеста и применением (или сайт не отдал языки):
-            // свои записи не трогаем, строки файлов не применены.
+            // SeoFilter выключен или схема не готова после describe: снимок применяется, блок нет.
+            $unavailable = self::REF_SEOFILTER_UNAVAILABLE;
+        } else {
+            try {
+                $this->languages = $this->site->languages();
+            } catch (\Throwable $e) {
+                $unavailable = 'site_languages_unavailable';
+                $this->error('CoreSync filter_seo: языки сайта не прочитались: ' . $e->getMessage());
+            }
+        }
+        if ($unavailable !== null) {
+            // Ни одна строка не применяется, свои записи не трогаются.
             foreach ($files as $kind => $name) {
                 $rows = (int) ($specs[$name]['rows'] ?? 0);
                 $this->report->add($kind, 'received', $rows);
                 $this->report->add($kind, 'failed', $rows);
-                $this->report->issue($kind, null, 'write_failed', null);
+                $this->report->issue($kind, null, 'write_failed', $unavailable);
             }
-            $this->error('CoreSync filter_seo: модуль SeoFilter недоступен, блок не применён');
+            $this->error('CoreSync filter_seo: блок не применён: ' . $unavailable);
 
             return $this->report->toArray();
         }

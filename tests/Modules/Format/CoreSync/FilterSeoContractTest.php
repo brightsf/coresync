@@ -116,15 +116,20 @@ class FilterSeoContractTest extends TestCase
     {
         foreach (['full', 'empty'] as $variant) {
             $manifest = $this->goldenManifest($variant);
-            $this->assertSame($manifest, $this->validator($this->capability())->validate($manifest));
+            $this->assertSame($manifest, $this->validator()->validate($manifest));
         }
     }
 
-    public function testKeyWithoutCapabilityIsRejected(): void
+    /**
+     * Решение p11: SeoFilter выключен или схема не готова после describe — манифест с ключом не
+     * отвергается (остальной снимок применяется, блок отчитается seofilter_unavailable).
+     */
+    public function testKeyIsAcceptedEvenWhenSeoFilterBecameUnavailable(): void
     {
         $this->moduleEnabled = false;
-        $this->assertManifestRejected($this->goldenManifest('full'), $this->capability(), 'способность не заявлена');
-        $this->assertManifestRejected($this->goldenManifest('full'), null, 'способность не заявлена');
+        $manifest = $this->goldenManifest('full');
+
+        $this->assertSame($manifest, $this->validator()->validate($manifest));
     }
 
     public function testManifestWithoutKeyAndFilesValidatesAsBefore(): void
@@ -133,19 +138,18 @@ class FilterSeoContractTest extends TestCase
         unset($manifest['filter_seo']);
         $manifest['files'] = array_slice($manifest['files'], 0, 5);
 
-        $this->assertSame($manifest, $this->validator(null)->validate($manifest));
-        $this->assertSame($manifest, $this->validator($this->capability())->validate($manifest));
+        $this->assertSame($manifest, $this->validator()->validate($manifest));
     }
 
     public function testKeyOnlyInV5Full(): void
     {
         $priceStock = $this->goldenManifest('full');
         $priceStock['sync_mode'] = Contract::SYNC_MODE_PRICE_STOCK;
-        $this->assertManifestRejected($priceStock, $this->capability(), 'V5 full');
+        $this->assertManifestRejected($priceStock, 'V5 full');
 
         $v4 = $this->goldenManifest('full');
         $v4['schema_version'] = '4.0.0';
-        $this->assertManifestRejected($v4, $this->capability(), 'filter_seo');
+        $this->assertManifestRejected($v4, 'filter_seo');
     }
 
     public function testKeyValueIsExactlyVersionOneZeroZero(): void
@@ -153,25 +157,25 @@ class FilterSeoContractTest extends TestCase
         foreach ([['version' => '1.0.1'], ['version' => '1.0.0', 'extra' => true], []] as $value) {
             $manifest = $this->goldenManifest('full');
             $manifest['filter_seo'] = $value;
-            $this->assertManifestRejected($manifest, $this->capability(), 'filter_seo');
+            $this->assertManifestRejected($manifest, 'filter_seo');
         }
         $this->expectException(ManifestException::class);
-        $this->validator($this->capability())->parse('{"filter_seo": "1.0.0"}');
+        $this->validator()->parse('{"filter_seo": "1.0.0"}');
     }
 
     public function testFilesRequireKeyAndKeyRequiresBothFiles(): void
     {
         $withoutKey = $this->goldenManifest('full');
         unset($withoutKey['filter_seo']);
-        $this->assertManifestRejected($withoutKey, $this->capability(), 'без ключа');
+        $this->assertManifestRejected($withoutKey, 'без ключа');
 
         $oneFile = $this->goldenManifest('full');
         array_pop($oneFile['files']);
-        $this->assertManifestRejected($oneFile, $this->capability(), Contract::FILTER_SEO_META_FILE);
+        $this->assertManifestRejected($oneFile, Contract::FILTER_SEO_META_FILE);
 
         $withRole = $this->goldenManifest('full');
         $withRole['files'][5]['role'] = 'filter_seo';
-        $this->assertManifestRejected($withRole, $this->capability(), 'files[5]');
+        $this->assertManifestRejected($withRole, 'files[5]');
     }
 
     // ---------------------------------------------------------------- строки
@@ -368,16 +372,16 @@ class FilterSeoContractTest extends TestCase
         return $describer->describe();
     }
 
-    private function validator(?FilterSeoCapability $capability): ManifestValidator
+    private function validator(): ManifestValidator
     {
-        return new ManifestValidator(null, $capability);
+        return new ManifestValidator();
     }
 
     /** @param array<string, mixed> $manifest */
-    private function assertManifestRejected(array $manifest, ?FilterSeoCapability $capability, string $needle): void
+    private function assertManifestRejected(array $manifest, string $needle): void
     {
         try {
-            $this->validator($capability)->validate($manifest);
+            $this->validator()->validate($manifest);
             $this->fail('манифест должен быть отвергнут: ' . $needle);
         } catch (ManifestException $e) {
             $this->assertStringContainsString($needle, $e->getMessage());
