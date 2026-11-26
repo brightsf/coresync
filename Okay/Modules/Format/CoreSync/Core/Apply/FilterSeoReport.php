@@ -1,0 +1,70 @@
+<?php
+
+namespace Okay\Modules\Format\CoreSync\Core\Apply;
+
+use Okay\Modules\Format\CoreSync\Core\Contract;
+
+/**
+ * Блок stats.filter_seo отчёта применения (контракт filter-seo/v1, apply-report.schema.json и README
+ * раздел 9). Каждая полученная строка попадает ровно в один счётчик исхода; deleted и released считают
+ * свои записи без строки и в received не входят. Issues: справочные adopted и released первыми,
+ * не больше 50, полный счёт в issues_total.
+ */
+class FilterSeoReport
+{
+    const FILE_LANDINGS = 'landings';
+    const FILE_META = 'meta';
+    const MAX_ISSUES = 50;
+    const REFERENCE_CODES = ['adopted', 'released'];
+
+    /** @var array<string, array<string, int>> */
+    private $counters = [
+        self::FILE_LANDINGS => [
+            'received' => 0, 'created' => 0, 'updated' => 0, 'unchanged' => 0, 'adopted' => 0,
+            'disabled' => 0, 'skipped' => 0, 'failed' => 0, 'deleted' => 0, 'released' => 0,
+        ],
+        self::FILE_META => [
+            'received' => 0, 'created' => 0, 'updated' => 0, 'unchanged' => 0,
+            'disabled' => 0, 'skipped' => 0, 'failed' => 0, 'deleted' => 0,
+        ],
+    ];
+
+    /** @var array<int, array{file:string, external_id:?string, code:string, ref:?string}> */
+    private $issues = [];
+
+    public function add(string $file, string $counter, int $by = 1): void
+    {
+        $this->counters[$file][$counter] += $by;
+    }
+
+    public function issue(string $file, ?string $externalId, string $code, ?string $ref = null): void
+    {
+        if ($ref !== null && mb_strlen($ref, 'UTF-8') > 255) {
+            $ref = mb_substr($ref, 0, 255, 'UTF-8');
+        }
+        $this->issues[] = ['file' => $file, 'external_id' => $externalId, 'code' => $code, 'ref' => $ref];
+    }
+
+    /** @return array<string, mixed> значение stats.filter_seo */
+    public function toArray(): array
+    {
+        $reference = [];
+        $other = [];
+        foreach ($this->issues as $issue) {
+            if (in_array($issue['code'], self::REFERENCE_CODES, true)) {
+                $reference[] = $issue;
+            } else {
+                $other[] = $issue;
+            }
+        }
+        $ordered = array_merge($reference, $other);
+
+        return [
+            'version'      => Contract::FILTER_SEO_VERSION,
+            'landings'     => $this->counters[self::FILE_LANDINGS],
+            'meta'         => $this->counters[self::FILE_META],
+            'issues'       => array_slice($ordered, 0, self::MAX_ISSUES),
+            'issues_total' => count($ordered),
+        ];
+    }
+}

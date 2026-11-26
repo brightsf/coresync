@@ -82,6 +82,12 @@ class ApplyStats
     /** @var int документы pending и ready без доехавшего файла: имеющееся по ним не тронуто */
     public $documentsPending = 0;
 
+    /**
+     * @var array<string, mixed>|null блок filter_seo (контракт filter-seo/v1, apply-report.schema.json);
+     *      null — в манифесте не было ключа filter_seo, блок в отчёт не идёт
+     */
+    public $filterSeo;
+
     // --- bind ---
     /** @var int связанные пары (товар/вариант) */
     public $bound = 0;
@@ -95,7 +101,7 @@ class ApplyStats
     /**
      * Полный/price_stock payload apply-report (аддитивные ключи — контракт «обнови модуль» не ломается).
      *
-     * @return array<string, int>
+     * @return array<string, mixed>
      */
     public function toArray(): array
     {
@@ -129,7 +135,7 @@ class ApplyStats
             'document_files_deferred'   => $this->documentFilesDeferred,
             'document_files_removed'    => $this->documentFilesRemoved,
             'documents_pending'         => $this->documentsPending,
-        ];
+        ] + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : []);
     }
 
     /**

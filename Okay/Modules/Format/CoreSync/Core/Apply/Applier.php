@@ -185,6 +185,8 @@ class Applier
     private $featureLinkAdoptionTransaction;
     /** @var FeatureLifecycleLock|null */
     private $featureLifecycleLock;
+    /** @var FilterSeoApplier|null SEO фильтра (filter_seo); null — блок не применяется */
+    private $filterSeoApplier;
     private $variantInventoryStore;
     private $inventoryVariantProducts = [];
     private $snapshotVariantIds = [];
@@ -209,8 +211,10 @@ class Applier
         ?FullMediaPreview $mediaPreview = null,
         ?PreviewFeatureLifecycle $previewLifecycle = null,
         ?VariantInventoryStore $variantInventoryStore = null,
-        ?ProductDocumentStore $productDocumentStore = null
+        ?ProductDocumentStore $productDocumentStore = null,
+        ?FilterSeoApplier $filterSeoApplier = null
     ) {
+        $this->filterSeoApplier = $filterSeoApplier;
         if ($mediaPreview !== null
             && (!$entityFactory instanceof PreviewEntityFactory || $featureLinkAdoptionTransaction !== null
                 || $featureLifecycleLock !== null || $logger !== null)) {
@@ -2042,6 +2046,7 @@ class Applier
         if ($isCancelled()) {
             return Contract::STATUS_CANCELLED;
         }
+        $this->applyFilterSeo($manifest, $stagingDir, $stats);
         if ($this->mediaPreview !== null) {
             $this->mediaPreview->setPhase('absent');
         }
@@ -2066,6 +2071,29 @@ class Applier
         }
 
         return $held ? Contract::STATUS_HELD : Contract::STATUS_APPLIED;
+    }
+
+    /**
+     * SEO фильтра (filter_seo 1.0.0) после товаров и редиректов: карты словарей уже обновлены этим
+     * снимком. Ключа в манифесте нет = свои записи не трогаются. Ошибка блока не меняет статус прогона.
+     *
+     * @param array<string, mixed> $manifest
+     */
+    private function applyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats): void
+    {
+        if ($this->schemaMajor !== 5 || !array_key_exists(Contract::MANIFEST_FILTER_SEO_KEY, $manifest)) {
+            return;
+        }
+        if ($this->filterSeoApplier === null || $this->mediaPreview !== null) {
+            $this->warning('CoreSync apply: filter_seo в манифесте, но применение SEO фильтра недоступно');
+
+            return;
+        }
+        try {
+            $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map);
+        } catch (\Throwable $e) {
+            $this->error('CoreSync apply: filter_seo не применён: ' . $e->getMessage());
+        }
     }
 
     /** A resumed file cannot be skipped under a different receiver policy digest. */
