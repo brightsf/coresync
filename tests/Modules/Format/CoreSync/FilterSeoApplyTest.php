@@ -206,6 +206,93 @@ class FilterSeoApplyTest extends TestCase
         $this->assertSame([], $env->map->find(['entity_type' => 'filter_meta']));
     }
 
+    public function testFirstSnapshotTransfersAnOrdinaryPredecessorAddressToItsSuccessor(): void
+    {
+        $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
+        $env = $this->env();
+        $this->stage('full');
+        $this->runApply($env, $this->manifest('full'));
+        $predecessor = $this->api->landingByExternal('41');
+        $lines = $this->lines('full', Contract::FILTER_SEO_LANDINGS_FILE);
+        $successor = json_decode($lines[1], true);
+        $successor['data']['redirect_from'] = array_merge(
+            $predecessor['redirect_from'],
+            [$predecessor['url'], self::MANUAL_SLUG]
+        );
+        sort($successor['data']['redirect_from'], SORT_STRING);
+        $successor['hash'] = FilterSeoRowValidator::canonicalHash($successor['data']);
+        $manifest = $this->replaceFile('full', Contract::FILTER_SEO_LANDINGS_FILE, [
+            json_encode($successor, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            $lines[2],
+            $lines[4],
+        ]);
+
+        [, $stats] = $this->runApply($env, $manifest);
+
+        $block = $stats->toArray()['filter_seo'];
+        $this->assertSame(1, $block['landings']['deleted']);
+        $this->assertSame(1, $block['landings']['released']);
+        $this->assertNull($this->api->landingByExternal('41'));
+        $this->assertNull($this->api->landings[$manual]['external_id']);
+        $this->assertSame(array_merge($predecessor['redirect_from'], [$predecessor['url']]),
+            $this->api->landingByExternal('42')['redirect_from']);
+        $this->assertContains([
+            'file' => 'landings', 'external_id' => '42', 'code' => 'redirect_slug_taken', 'ref' => self::MANUAL_SLUG,
+        ], $block['issues']);
+
+        $writes = $this->api->writes;
+        $this->runApply($env, $manifest);
+        $this->assertSame($writes, $this->api->writes);
+    }
+
+    /** @dataProvider malformedEmptyGzipFiles */
+    public function testMalformedEmptyFileCannotDeleteLandings(string $bytes): void
+    {
+        $env = $this->env();
+        $this->stage('full');
+        $this->runApply($env, $this->manifest('full'));
+        $landings = $this->api->landings;
+        $this->stage('empty');
+        $manifest = $this->replaceFileBytes('empty', Contract::FILTER_SEO_LANDINGS_FILE, $bytes, 0);
+
+        [, $stats] = $this->runApply($env, $manifest);
+
+        $block = $stats->toArray()['filter_seo'];
+        $this->assertSame($landings, $this->api->landings);
+        $this->assertSame(0, $block['landings']['deleted']);
+        $this->assertContains([
+            'file' => 'landings', 'external_id' => null, 'code' => 'invalid_row', 'ref' => null,
+        ], $block['issues']);
+        $this->assertSame(5, $block['meta']['deleted']);
+    }
+
+    public function malformedEmptyGzipFiles(): array
+    {
+        $empty = gzencode('');
+        return [
+            'plain text' => ["\n"],
+            'missing trailer' => [substr($empty, 0, -8)],
+            'invalid crc' => [substr_replace($empty, "\x01", -8, 1)],
+            'garbage after a member' => [$empty . 'garbage'],
+        ];
+    }
+
+    public function testValidConcatenatedEmptyGzipMembersCanDeleteLandings(): void
+    {
+        $env = $this->env();
+        $this->stage('full');
+        $this->runApply($env, $this->manifest('full'));
+        $this->stage('empty');
+        $manifest = $this->replaceFileBytes(
+            'empty', Contract::FILTER_SEO_LANDINGS_FILE, gzencode('') . gzencode("\n"), 0
+        );
+
+        [, $stats] = $this->runApply($env, $manifest);
+
+        $this->assertSame([], $this->api->landings);
+        $this->assertSame(4, $stats->toArray()['filter_seo']['landings']['deleted']);
+    }
+
     public function testManualLandingIsUntouchedWhenAdoptionReservationCannotBeWritten(): void
     {
         $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
@@ -621,6 +708,22 @@ class FilterSeoApplyTest extends TestCase
         $this->assertSame([], $this->api->writes);
     }
 
+    public function testMetadataPreflightFailureAccountsForAllReceivedRows(): void
+    {
+        $this->api->failOn['listExchangeOwned'] = new \RuntimeException('cannot list managed metadata');
+        $env = $this->env();
+        $this->stage('full');
+
+        [$status, $stats] = $this->runApply($env, $this->manifest('full'));
+
+        $block = $stats->toArray()['filter_seo'];
+        $this->assertSame(Contract::STATUS_APPLIED, $status);
+        $this->assertSame(5, $block['meta']['received']);
+        $this->assertSame(5, $block['meta']['failed']);
+        $this->assertSame([], $this->api->metas);
+        $this->assertSame(4, $block['landings']['created']);
+    }
+
     /** Не больше 50 issues, полный счёт в issues_total; справочные adopted первыми. */
     public function testIssuesAreCappedWithReferenceCodesFirst(): void
     {
@@ -756,13 +859,19 @@ class FilterSeoApplyTest extends TestCase
     private function replaceFile(string $variant, string $name, array $lines): array
     {
         $gz = (string) gzencode(implode("\n", $lines) . "\n");
+
+        return $this->replaceFileBytes($variant, $name, $gz, count($lines));
+    }
+
+    private function replaceFileBytes(string $variant, string $name, string $gz, int $rows): array
+    {
         file_put_contents($this->stagingDir . '/' . $name, $gz);
         $manifest = $this->manifest($variant);
         foreach ($manifest['files'] as &$file) {
             if ($file['name'] === $name) {
                 $file['sha256'] = hash('sha256', $gz);
                 $file['bytes'] = strlen($gz);
-                $file['rows'] = count($lines);
+                $file['rows'] = $rows;
             }
         }
         unset($file);

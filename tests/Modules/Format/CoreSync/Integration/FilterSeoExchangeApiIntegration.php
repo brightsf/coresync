@@ -47,31 +47,9 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
 
     public function testGoldenFullThenEmptyAgainstRealExchangeApi(): void
     {
-        $capability = new FilterSeoCapability(
-            static function (): bool { return true; },
-            function () { return $this->api(); },
-            null
-        );
-        $this->assertTrue($capability->declared(), 'реальный API: версия 1 и schemaReady');
-
-        $manual = $this->api()->saveLanding(null, [
-            'category_id' => 4, 'brand_id' => 6, 'url' => 'grundfos-poverhnostnye', 'redirect_from' => [],
-            'position' => 3, 'visible' => true, 'robots' => null, 'external_id' => null, 'disabled_reason' => null,
-            'visible_products' => null, 'conditions' => [],
-            'translations' => [1 => ['name' => 'Ручная', 'name_h1' => 'Ручная H1', 'meta_title' => '',
-                'meta_description' => '', 'meta_keywords' => '', 'annotation' => '', 'description' => '<p>старое</p>']],
-        ]);
-        $map = new MapEntityStub();
-        foreach ([
-            ['category', '6460', 3], ['category', '6464', 4], ['category', '6469', 5],
-            ['brand', '6', 5], ['brand', '7', 6], ['feature', '101', 7], ['feature', '102', 8],
-            ['feature_value', '101:9011', 42], ['feature_value', '101:9012', 43],
-            ['feature_value', '102:9021', 50], ['feature_value', '102:9022', 51],
-        ] as [$type, $externalId, $localId]) {
-            $map->add(['entity_type' => $type, 'external_id' => $externalId, 'local_id' => $localId,
-                'applied_hash' => 'seeded', 'image_state' => null]);
-        }
-        $applier = new FilterSeoApplier($capability, new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]));
+        $manual = $this->seedManualLanding();
+        $map = $this->seedMap();
+        $applier = $this->applier();
 
         // full: отчёт ровно как golden, записи в таблицах модуля.
         $block = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
@@ -104,6 +82,97 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
             $this->rows('SELECT id,url,external_id FROM ok_format__seo_pages ORDER BY id'));
         $this->assertSame(0, $this->countRows('SELECT COUNT(*) FROM ok_format__seo_meta'));
         $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
+    }
+
+    public function testAdoptionMapFailuresBeforeAndAfterRealLandingWrite(): void
+    {
+        $api = $this->api();
+        $manual = $this->seedManualLanding();
+        $before = $api->getLanding($manual);
+        $map = $this->seedMap();
+        $applier = $this->applier();
+        $manifest = $this->stageOnlyManualAdoption();
+
+        $map->throwOnPhase = 'add';
+        $first = $applier->apply($manifest, $this->staging, new MapGateway($map));
+
+        $this->assertSame(1, $first['landings']['failed']);
+        $this->assertSame($before, $api->getLanding($manual));
+        $this->assertEmpty($map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
+
+        $map->throwOnPhase = 'update';
+        $second = $applier->apply($manifest, $this->staging, new MapGateway($map));
+
+        $this->assertSame(1, $second['landings']['failed']);
+        $after = $api->getLanding($manual);
+        $this->assertSame('44', $after['external_id']);
+        $state = $map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '44']);
+        $this->assertSame(FilterSeoApplier::MAP_ADOPTION_PENDING, $state->image_state);
+        $this->assertSame('', $state->applied_hash);
+
+        $map->throwOnPhase = null;
+        $empty = $applier->apply($this->stage('empty'), $this->staging, new MapGateway($map));
+
+        $this->assertSame(1, $empty['landings']['released']);
+        $this->assertSame(array_merge($after, ['external_id' => null]), $api->getLanding($manual));
+        $this->assertEmpty($map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
+    }
+
+    private function seedManualLanding(): int
+    {
+        return $this->api()->saveLanding(null, [
+            'category_id' => 4, 'brand_id' => 6, 'url' => 'grundfos-poverhnostnye', 'redirect_from' => [],
+            'position' => 3, 'visible' => true, 'robots' => null, 'external_id' => null, 'disabled_reason' => null,
+            'visible_products' => null, 'conditions' => [],
+            'translations' => [1 => ['name' => 'Ручная', 'name_h1' => 'Ручная H1', 'meta_title' => '',
+                'meta_description' => '', 'meta_keywords' => '', 'annotation' => '', 'description' => '<p>старое</p>']],
+        ]);
+    }
+
+    private function seedMap(): MapEntityStub
+    {
+        $map = new MapEntityStub();
+        foreach ([
+            ['category', '6460', 3], ['category', '6464', 4], ['category', '6469', 5],
+            ['brand', '6', 5], ['brand', '7', 6], ['feature', '101', 7], ['feature', '102', 8],
+            ['feature_value', '101:9011', 42], ['feature_value', '101:9012', 43],
+            ['feature_value', '102:9021', 50], ['feature_value', '102:9022', 51],
+        ] as [$type, $externalId, $localId]) {
+            $map->add(['entity_type' => $type, 'external_id' => $externalId, 'local_id' => $localId,
+                'applied_hash' => 'seeded', 'image_state' => null]);
+        }
+        return $map;
+    }
+
+    private function applier(): FilterSeoApplier
+    {
+        $capability = new FilterSeoCapability(
+            static function (): bool { return true; },
+            function () { return $this->api(); },
+            null
+        );
+        $this->assertTrue($capability->declared(), 'реальный API: версия 1 и schemaReady');
+        return new FilterSeoApplier($capability, new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]));
+    }
+
+    private function stageOnlyManualAdoption(): array
+    {
+        $manifest = $this->stage('full');
+        $path = $this->staging . '/' . Contract::FILTER_SEO_LANDINGS_FILE;
+        $lines = explode("\n", gzdecode(file_get_contents($path)));
+        $gz = gzencode($lines[3] . "\n");
+        file_put_contents($path, $gz);
+        foreach ($manifest['files'] as &$file) {
+            if ($file['name'] === Contract::FILTER_SEO_LANDINGS_FILE) {
+                $file['rows'] = 1;
+                $file['bytes'] = strlen($gz);
+                $file['sha256'] = hash('sha256', $gz);
+                break;
+            }
+        }
+        unset($file);
+
+        return $manifest;
     }
 
     /** @return array<string, mixed> манифест пакета с файлами SEO фильтра в staging */

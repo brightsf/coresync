@@ -113,9 +113,12 @@ class FilterSeoApplier
         }
 
         foreach ($files as $kind => $name) {
+            $spec = $specs[$name] ?? [];
+            $this->report->add($kind, 'received', (int) ($spec['rows'] ?? 0));
             try {
-                $this->applyFile($kind, rtrim($stagingDir, '/') . '/' . $name, $specs[$name] ?? []);
+                $this->applyFile($kind, rtrim($stagingDir, '/') . '/' . $name, $spec);
             } catch (\Throwable $e) {
+                $this->report->failOutstandingRows($kind);
                 $this->report->issue($kind, null, 'write_failed', null);
                 $this->error('CoreSync filter_seo: ' . $kind . ' остановлен: ' . $e->getMessage());
             }
@@ -130,9 +133,7 @@ class FilterSeoApplier
     {
         $read = $this->fileReader->read($path, $spec);
         if ($read['error'] !== null) {
-            $rows = (int) ($spec['rows'] ?? 0);
-            $this->report->add($kind, 'received', $rows);
-            $this->report->add($kind, 'failed', $rows);
+            $this->report->failOutstandingRows($kind);
             $this->report->issue($kind, null, FilterSeoRowValidator::CODE_INVALID_ROW, $read['error']['ref']);
             $this->warning('CoreSync filter_seo: файл ' . basename($path) . ' не прошёл проверку, свои записи не тронуты');
 
@@ -144,9 +145,15 @@ class FilterSeoApplier
         $ownedMetaIds = $landings ? [] : $this->exchangeOwnedMetaIds();
         $present = [];
         foreach ($read['rows'] as $row) {
+            $present[(string) $row['line']['external_id']] = true;
+        }
+        if ($landings) {
+            // Освобождаем адреса удалённых посадочных прежде, чем их запросит преемник.
+            $this->removeAbsent($kind, $type, $present);
+        }
+
+        foreach ($read['rows'] as $row) {
             $externalId = (string) $row['line']['external_id'];
-            $present[$externalId] = true;
-            $this->report->add($kind, 'received');
             try {
                 $outcome = $landings
                     ? $this->applyLanding($row['line'], $row['native'])
@@ -159,6 +166,14 @@ class FilterSeoApplier
             $this->report->add($kind, $outcome);
         }
 
+        if (!$landings) {
+            $this->removeAbsent($kind, $type, $present);
+        }
+    }
+
+    /** @param array<string, true> $present */
+    private function removeAbsent(string $kind, string $type, array $present): void
+    {
         // Ключ есть, строки нет: запись удалена в ядре.
         foreach ($this->map->allLocalIds($type) as $externalId => $localId) {
             if (isset($present[(string) $externalId])) {

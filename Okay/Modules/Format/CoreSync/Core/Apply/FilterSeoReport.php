@@ -37,6 +37,13 @@ class FilterSeoReport
         $this->counters[$file][$counter] += $by;
     }
 
+    public function failOutstandingRows(string $file): void
+    {
+        $counts = $this->counters[$file];
+        $outcomes = array_diff_key($counts, array_flip(['received', 'deleted', 'released']));
+        $this->add($file, 'failed', $counts['received'] - array_sum($outcomes));
+    }
+
     public function issue(string $file, ?string $externalId, string $code, ?string $ref = null): void
     {
         if ($ref !== null && mb_strlen($ref, 'UTF-8') > 255) {
@@ -48,16 +55,16 @@ class FilterSeoReport
     /** @return array<string, mixed> значение stats.filter_seo */
     public function toArray(): array
     {
-        $reference = [];
+        $groups = array_fill_keys(self::REFERENCE_CODES, []);
         $other = [];
         foreach ($this->issues as $issue) {
-            if (in_array($issue['code'], self::REFERENCE_CODES, true)) {
-                $reference[] = $issue;
+            if (isset($groups[$issue['code']])) {
+                $groups[$issue['code']][] = $issue;
             } else {
                 $other[] = $issue;
             }
         }
-        $ordered = array_merge($reference, $other);
+        $ordered = array_merge($groups['adopted'], $groups['released'], $other);
 
         return [
             'version'      => Contract::FILTER_SEO_VERSION,

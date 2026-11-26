@@ -245,6 +245,7 @@ class FakeSeoFilterExchangeApi
 
     public function listExchangeOwned(): array
     {
+        $this->maybeFail('listExchangeOwned');
         $out = ['landings' => [], 'metas' => []];
         foreach (['landings' => $this->landings, 'metas' => $this->metas] as $key => $records) {
             foreach ($records as $record) {
