@@ -558,6 +558,30 @@ class FilterSeoApplyTest extends TestCase
         $this->assertTrue($this->api->landingByExternal('41')['visible']);
     }
 
+    public function testOptionAliasesResolveToOneLocalValueInAnOrCondition(): void
+    {
+        $env = $this->env();
+        $valueId = $this->localId($env, 'feature_value', '101:9011');
+        $this->removeMap($env, 'feature_value', '101:9012');
+        $env->map->add(['entity_type' => 'feature_value', 'external_id' => '101:9012',
+            'local_id' => $valueId, 'applied_hash' => 'alias', 'image_state' => null]);
+        $this->stage('full');
+        $lines = $this->lines('full', Contract::FILTER_SEO_LANDINGS_FILE);
+        $row = json_decode($lines[0], true);
+        $row['data']['conditions'][0]['value_external_ids'] = ['9011', '9012'];
+        $row['hash'] = FilterSeoRowValidator::canonicalHash($row['data']);
+        $lines[0] = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $manifest = $this->replaceFile('full', Contract::FILTER_SEO_LANDINGS_FILE, $lines);
+
+        [, $first] = $this->runApply($env, $manifest);
+
+        $this->assertSame(0, $first->toArray()['filter_seo']['landings']['failed']);
+        $this->assertSame([$valueId], $this->api->landingByExternal('41')['conditions'][0]['value_ids']);
+        $writes = $this->api->writes;
+        $this->runApply($env, $manifest);
+        $this->assertSame($writes, $this->api->writes);
+    }
+
     public function testFeatureNotFilterableWritesLandingDisabled(): void
     {
         $env = $this->env();

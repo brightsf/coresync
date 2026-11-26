@@ -259,6 +259,9 @@ class FilterSeoApplier
             foreach ($condition['value_external_ids'] as $value) {
                 $valueIds[] = $this->local(Contract::ENTITY_FEATURE_VALUE, $feature . ':' . $value, 'unmapped_value', $unmapped);
             }
+            // Несколько номеров ядра могут указывать на одно значение сайта: в ИЛИ оно одно.
+            $valueIds = array_values(array_unique($valueIds, SORT_NUMERIC));
+            sort($valueIds, SORT_NUMERIC);
             $conditions[] = ['feature_id' => $featureId, 'value_ids' => $valueIds, 'external' => $feature];
         }
         if ($unmapped !== []) {
