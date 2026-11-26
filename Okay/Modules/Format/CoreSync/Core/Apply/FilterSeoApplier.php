@@ -152,12 +152,17 @@ class FilterSeoApplier
             $this->removeAbsent($kind, $type, $present);
         }
 
+        $landingSets = [];
         foreach ($read['rows'] as $row) {
             $externalId = (string) $row['line']['external_id'];
+            $landing = null;
             try {
                 $outcome = $landings
-                    ? $this->applyLanding($row['line'], $row['native'])
+                    ? $this->applyLanding($row['line'], $row['native'], $landing)
                     : $this->applyMeta($row['line'], $row['native'], $ownedMetaIds);
+                if ($landing !== null) {
+                    $landingSets[$externalId] = $landing;
+                }
             } catch (\Throwable $e) {
                 $this->report->issue($kind, $externalId, 'write_failed', $this->reason($e));
                 $this->error('CoreSync filter_seo: ' . $kind . ' ' . $externalId . ': ' . $e->getMessage());
@@ -166,8 +171,23 @@ class FilterSeoApplier
             $this->report->add($kind, $outcome);
         }
 
-        if (!$landings) {
+        if ($landings) {
+            $this->reportExactSetAmbiguities($landingSets);
+        } else {
             $this->removeAbsent($kind, $type, $present);
+        }
+    }
+
+    /** @param array<string, array{category: int, key: string, slug: string}> $landingSets */
+    private function reportExactSetAmbiguities(array $landingSets): void
+    {
+        $manualSets = [];
+        foreach ($landingSets as $id => $landing) {
+            $category = $landing['category'];
+            $manualSets[$category] = $manualSets[$category] ?? $this->site->visibleManualLandingSets($category);
+            if (isset($manualSets[$category][$landing['key']])) {
+                $this->report->issue(FilterSeoReport::FILE_LANDINGS, (string) $id, 'exact_set_ambiguous', $landing['slug']);
+            }
         }
     }
 
@@ -193,9 +213,10 @@ class FilterSeoApplier
     /**
      * @param array<string, mixed> $line
      * @param mixed $native
+     * @param array{category: int, key: string, slug: string}|null $visibleSet
      * @return string счётчик исхода строки
      */
-    private function applyLanding(array $line, $native): string
+    private function applyLanding(array $line, $native, ?array &$visibleSet): string
     {
         $kind = FilterSeoReport::FILE_LANDINGS;
         $externalId = (string) $line['external_id'];
@@ -332,6 +353,15 @@ class FilterSeoApplier
                 'annotation_html' => 'annotation', 'description_html' => 'description',
             ]),
         ];
+        if ($write['visible']) {
+            $visibleSet = [
+                'category' => $categoryId,
+                'key' => FilterSeoSiteReader::landingSetKey(
+                    (int) $brandId, array_column($write['conditions'], 'value_ids', 'feature_id')
+                ),
+                'slug' => $slug,
+            ];
+        }
         $digest = $this->digest($line['hash'], $write);
         $outcome = $siteReason !== null ? 'disabled' : null;
         if ($own !== null && !$pendingAdoption && $mapRow !== null && (string) $mapRow->applied_hash === $digest) {

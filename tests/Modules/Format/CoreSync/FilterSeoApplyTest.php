@@ -607,6 +607,30 @@ class FilterSeoApplyTest extends TestCase
         $this->assertContains(['file' => 'landings', 'external_id' => '42', 'code' => 'slug_taken_by_manual', 'ref' => 'nasosy-75-100-mm'], $block['issues']);
     }
 
+    public function testManualExactSetAmbiguityIsReportedForCreatedAndUnchangedLanding(): void
+    {
+        $env = $this->env();
+        $category = $this->localId($env, 'category', '6464');
+        $brand = $this->localId($env, 'brand', '6');
+        $feature = $this->localId($env, 'feature', '101');
+        $value = $this->localId($env, 'feature_value', '101:9011');
+        $this->site->manualLandingSets[$category] = [
+            $brand . '|' . $feature . ':' . $value => true,
+        ];
+        $this->stage('full');
+        $manifest = $this->manifest('full');
+        $issue = ['file' => 'landings', 'external_id' => '41', 'code' => 'exact_set_ambiguous',
+            'ref' => 'pedrollo-nerzhaveyushchie'];
+
+        [, $first] = $this->runApply($env, $manifest);
+        $this->assertContains($issue, $first->toArray()['filter_seo']['issues']);
+        $writes = $this->api->writes;
+
+        [, $repeat] = $this->runApply($env, $manifest);
+        $this->assertContains($issue, $repeat->toArray()['filter_seo']['issues']);
+        $this->assertSame($writes, $this->api->writes);
+    }
+
     /** Адрес истории занят ручной страницей (в том числе освобождённой): 301 не будет, адрес пропущен. */
     public function testRedirectSlugTakenIsSkipped(): void
     {

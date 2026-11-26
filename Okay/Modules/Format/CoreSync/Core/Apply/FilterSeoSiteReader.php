@@ -5,10 +5,11 @@ namespace Okay\Modules\Format\CoreSync\Core\Apply;
 use Okay\Core\EntityFactory;
 use Okay\Entities\FeaturesEntity;
 use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
+use Okay\Modules\Format\SeoFilter\Entities\SeoFilterEntity;
 
 /**
- * Что FilterSeoApplier читает у самого сайта (не через SeoFilter): языки и участие свойства в
- * фильтре категории. Отдельный класс, чтобы FilterSeoApplier проверялся без БД.
+ * Чтения сайта для FilterSeoApplier. Все изменения SeoFilter остаются за его ExchangeApi.
+ * Отдельный класс позволяет проверять применение без БД.
  */
 class FilterSeoSiteReader
 {
@@ -50,6 +51,51 @@ class FilterSeoSiteReader
         }
 
         return $this->inFilter[$featureId] && isset($this->featureCategories[$featureId][$categoryId]);
+    }
+
+    /**
+     * Видимые ручные посадочные читаются свежим запросом после применения файла: только так
+     * учитываются страницы, заново перенятые или освобождённые в этом прогоне.
+     *
+     * @return array<string, true>
+     */
+    public function visibleManualLandingSets(int $categoryId): array
+    {
+        /** @var SeoFilterEntity $landings */
+        $landings = $this->entityFactory->get(SeoFilterEntity::class);
+        $pages = $landings->find(['category_id' => $categoryId, 'visible' => 1, 'source' => 'manual']);
+        if (!$pages) {
+            return [];
+        }
+
+        $sets = [];
+        foreach ($landings->bindFeatures($pages) as $page) {
+            $features = [];
+            foreach ($page->features as $condition) {
+                $value = (int) $condition->feature_value_id;
+                if ($value <= 0 || (string) $condition->feature_url === '' || (string) $condition->value_url === '') {
+                    continue 2; // Диапазоны и значения без ЧПУ не совпадают с обычным фильтром.
+                }
+                $features[(int) $condition->feature_id][] = $value;
+            }
+            $sets[self::landingSetKey((int) $page->brand_id, $features)] = true;
+        }
+
+        return $sets;
+    }
+
+    /** @param array<int, array<int, int>> $features */
+    public static function landingSetKey(int $brandId, array $features): string
+    {
+        ksort($features, SORT_NUMERIC);
+        $parts = [(string) $brandId];
+        foreach ($features as $id => $values) {
+            $values = array_unique($values);
+            sort($values, SORT_NUMERIC);
+            $parts[] = $id . ':' . implode(',', $values);
+        }
+
+        return implode('|', $parts);
     }
 
     /** Новый прогон читает сайт заново. */

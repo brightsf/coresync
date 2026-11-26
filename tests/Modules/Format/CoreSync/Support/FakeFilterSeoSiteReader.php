@@ -15,6 +15,8 @@ class FakeFilterSeoSiteReader extends FilterSeoSiteReader
     public $notFilterable = [];
     /** @var \Throwable|null */
     public $languagesError;
+    /** @var array<int, array<string, true>> */
+    public $manualLandingSets = [];
 
     /** @param array<string, int> $languages */
     public function __construct(array $languages = ['ru' => 1, 'uk' => 2])
@@ -34,6 +36,11 @@ class FakeFilterSeoSiteReader extends FilterSeoSiteReader
     public function featureFilterable(int $featureId, int $categoryId): bool
     {
         return empty($this->notFilterable[$featureId]);
+    }
+
+    public function visibleManualLandingSets(int $categoryId): array
+    {
+        return $this->manualLandingSets[$categoryId] ?? [];
     }
 
     public function reset(): void

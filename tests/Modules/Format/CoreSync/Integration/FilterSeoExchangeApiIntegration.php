@@ -2,13 +2,18 @@
 
 namespace Tests\Modules\Format\CoreSync\Integration;
 
+use Okay\Core\EntityFactory;
+use Okay\Core\Languages;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
 use Okay\Modules\Format\CoreSync\Core\Apply\MapGateway;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\FilterSeoCapability;
+use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
 use Tests\Modules\Format\CoreSync\Support\FakeFilterSeoSiteReader;
 use Tests\Modules\Format\CoreSync\Support\MapEntityStub;
 use Tests\Modules\Format\SeoFilter\Support\DbTestCase;
+use Tests\Modules\Format\SeoFilter\Support\OkayDatabase;
 
 require_once '/cs/tests/Modules/Format/CoreSync/Support/ApplierStubs.php';
 require_once '/cs/tests/Modules/Format/CoreSync/Support/FakeFilterSeoSiteReader.php';
@@ -118,15 +123,35 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertEmpty($map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
     }
 
-    private function seedManualLanding(): int
+    public function testSiteReaderLoadsOnlyVisibleManualExactSetsInRequestedCategory(): void
     {
-        return $this->api()->saveLanding(null, [
+        $this->seedManualLanding([
+            'brand_id' => 5,
+            'url' => 'manual-match',
+            'conditions' => [['feature_id' => 7, 'value_ids' => [43, 42]]],
+        ]);
+        $this->seedManualLanding(['url' => 'manual-hidden', 'visible' => false]);
+        $this->seedManualLanding(['url' => 'exchange-owned', 'external_id' => '99']);
+        $this->seedManualLanding(['url' => 'another-category', 'category_id' => 3]);
+        $reader = new FilterSeoSiteReader(
+            OkayDatabase::service(EntityFactory::class),
+            new ProductContentLanguageCatalog(OkayDatabase::service(Languages::class))
+        );
+
+        $this->assertSame(['5|7:42,43' => true], $reader->visibleManualLandingSets(4));
+        $this->assertSame([6 => true], $reader->visibleManualLandingSets(3));
+        $this->assertSame([], $reader->visibleManualLandingSets(5));
+    }
+
+    private function seedManualLanding(array $overrides = []): int
+    {
+        return $this->api()->saveLanding(null, array_replace([
             'category_id' => 4, 'brand_id' => 6, 'url' => 'grundfos-poverhnostnye', 'redirect_from' => [],
             'position' => 3, 'visible' => true, 'robots' => null, 'external_id' => null, 'disabled_reason' => null,
             'visible_products' => null, 'conditions' => [],
             'translations' => [1 => ['name' => 'Ручная', 'name_h1' => 'Ручная H1', 'meta_title' => '',
                 'meta_description' => '', 'meta_keywords' => '', 'annotation' => '', 'description' => '<p>старое</p>']],
-        ]);
+        ], $overrides));
     }
 
     private function seedMap(): MapEntityStub
