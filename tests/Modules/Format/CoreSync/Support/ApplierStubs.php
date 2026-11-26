@@ -129,6 +129,25 @@ final class MapEntityStub
         return true;
     }
 
+    /** Снятие строки карты (MapGateway::removeChecked), как Entity::delete. */
+    public function delete($ids)
+    {
+        foreach ((array) $ids as $id) {
+            if (isset($this->rows[(int) $id])) {
+                $row = $this->rows[(int) $id];
+                unset($this->rows[(int) $id]);
+                $this->writeLog[] = [
+                    'op'           => 'delete',
+                    'entity_type'  => $row['entity_type'] ?? null,
+                    'external_id'  => $row['external_id'] ?? null,
+                    'applied_hash' => null,
+                ];
+            }
+        }
+
+        return true;
+    }
+
     /**
      * @param array<string, mixed> $filter
      * @return object|false

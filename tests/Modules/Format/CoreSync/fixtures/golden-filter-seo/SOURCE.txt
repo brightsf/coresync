@@ -1,0 +1,4 @@
+Копия golden контракта filter_seo 1.0.0 без изменений.
+Источник: b2bCRM 5814a34a39f5f7eaee2a4f66deff869b2c2025e9,
+docs/contracts/satellite/filter-seo/v1/golden/{full,empty}/ (без несжатых *.ndjson для чтения).
+Обновлять только переносом из b2bCRM при смене версии способности.

@@ -1,0 +1,36 @@
+{
+    "filter_seo": {
+        "version": "1.0.0",
+        "landings": {
+            "received": 0,
+            "created": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "adopted": 0,
+            "disabled": 0,
+            "skipped": 0,
+            "failed": 0,
+            "deleted": 3,
+            "released": 1
+        },
+        "meta": {
+            "received": 0,
+            "created": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "disabled": 0,
+            "skipped": 0,
+            "failed": 0,
+            "deleted": 5
+        },
+        "issues": [
+            {
+                "file": "landings",
+                "external_id": "44",
+                "code": "released",
+                "ref": "grundfos-poverhnostnye"
+            }
+        ],
+        "issues_total": 1
+    }
+}

@@ -34,3 +34,31 @@ the previous published snapshot remains available.
 Получатель проверяет ID, владельца карты и принадлежность варианта
 товару. При несовпадении такой вариант не создаётся. Обычные строки
 с объектом `price` сохраняют прежнее поведение.
+
+### SEO фильтра: `filter_seo` 1.0.0
+
+Истина контракта: b2bCRM `docs/contracts/satellite/filter-seo/v1/` (README, схемы строк и отчёта,
+golden). Копия golden для тестов модуля: `tests/Modules/Format/CoreSync/fixtures/golden-filter-seo/`.
+
+- Describe заявляет `filter_seo: {"version":"1.0.0"}` только при совместимом Format/SeoFilter: есть
+  класс `Okay\Modules\Format\SeoFilter\Exchange\ExchangeApi`, модуль установлен и включён,
+  `apiVersion() === 1`, `schemaReady() === true` (`Core/FilterSeoCapability.php`). Номер версии модуля
+  не проверяется. Модуль сняли: способность пропадает со следующим describe, записи обмена в его
+  таблицах остаются.
+- Манифест: ключ `filter_seo` ровно `{"version":"1.0.0"}` допустим только в V5 `full` и только при
+  заявленной способности; тогда в `files` по одной обычной ndjson-записи `filter-landings.ndjson.gz`
+  и `filter-meta.ndjson.gz`. Без ключа этих файлов быть не должно. Иначе манифест отвергается.
+- Применение (`Core/Apply/FilterSeoApplier.php`) идёт в full V5 после товаров и редиректов, пишет
+  только через ExchangeApi. Своя запись = строка карты `filter_landing` / `filter_meta` (ключ =
+  `external_id` строки). В `applied_hash` строки карты лежит отпечаток: хэш строки плюс переведённые
+  местные номера и решения сайта; совпал = `unchanged` без записи. Перенятая через `adopt_existing`
+  ручная посадочная помечается в карте (`image_state = adopted`) и при удалении записи в ядре
+  освобождается (`releaseLanding`), а не удаляется.
+- Ключа нет в манифесте: свои записи не трогаются. Ключ с пустым файлом: свои записи удаляются.
+- Ошибка строки (схема, hash, нет языка сайта, `text_too_long`) пропускает строку; ошибка файла
+  (sha256, порядок или дубль `external_id`, нечитаемая строка) не применяет файл целиком. Сбой
+  скачивания файла SEO фильтра не роняет снимок. Отчёт: `stats.filter_seo` по
+  `apply-report.schema.json`, не больше 50 issues, `adopted` и `released` первыми. Ошибка в блоке не
+  меняет статус прогона.
+- Интеграционный тест на настоящем ExchangeApi и MySQL: `tools/filter-seo-integration/run.sh`
+  (основной `tools/php74-suite` его не исполняет: нужна база).

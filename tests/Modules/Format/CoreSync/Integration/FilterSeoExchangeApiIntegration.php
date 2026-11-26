@@ -1,0 +1,124 @@
+<?php
+
+namespace Tests\Modules\Format\CoreSync\Integration;
+
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
+use Okay\Modules\Format\CoreSync\Core\Apply\MapGateway;
+use Okay\Modules\Format\CoreSync\Core\Contract;
+use Okay\Modules\Format\CoreSync\Core\FilterSeoCapability;
+use Tests\Modules\Format\CoreSync\Support\FakeFilterSeoSiteReader;
+use Tests\Modules\Format\CoreSync\Support\MapEntityStub;
+use Tests\Modules\Format\SeoFilter\Support\DbTestCase;
+
+require_once '/cs/tests/Modules/Format/CoreSync/Support/ApplierStubs.php';
+require_once '/cs/tests/Modules/Format/CoreSync/Support/FakeFilterSeoSiteReader.php';
+
+/**
+ * FilterSeoApplier против настоящего ExchangeApi канонического Format/SeoFilter на MySQL (golden
+ * контракта filter-seo/v1, b2bCRM 5814a34a). Запуск только через tools/filter-seo-integration/run.sh:
+ * нужна база и хост OkayCMS 4.5.2, поэтому имя файла без суффикса Test.php (основной сьют его не
+ * исполняет). Карта CoreSync и "свойство в фильтре" — двойники в памяти, всё остальное настоящее:
+ * установка модуля штатным Installer, таблицы, проверка схемы, транзакции и коды отказа API.
+ */
+class FilterSeoExchangeApiIntegration extends DbTestCase
+{
+    private const FIXTURES = '/cs/tests/Modules/Format/CoreSync/fixtures/golden-filter-seo/';
+
+    /** @var string */
+    private $staging;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->installModule();
+        // Значения второго свойства (в базе сьюта SeoFilter у свойства 8 одно значение 50).
+        $this->pdo()->exec("INSERT INTO ok_features_values (id,feature_id,value,translit,position) VALUES
+            (51,8,'100','100',2)");
+        $this->staging = sys_get_temp_dir() . '/coresync_fseo_it_' . uniqid('', true);
+        mkdir($this->staging, 0775, true);
+    }
+
+    protected function tearDown(): void
+    {
+        array_map('unlink', glob($this->staging . '/*') ?: []);
+        @rmdir($this->staging);
+        parent::tearDown();
+    }
+
+    public function testGoldenFullThenEmptyAgainstRealExchangeApi(): void
+    {
+        $capability = new FilterSeoCapability(
+            static function (): bool { return true; },
+            function () { return $this->api(); },
+            null
+        );
+        $this->assertTrue($capability->declared(), 'реальный API: версия 1 и schemaReady');
+
+        $manual = $this->api()->saveLanding(null, [
+            'category_id' => 4, 'brand_id' => 6, 'url' => 'grundfos-poverhnostnye', 'redirect_from' => [],
+            'position' => 3, 'visible' => true, 'robots' => null, 'external_id' => null, 'disabled_reason' => null,
+            'visible_products' => null, 'conditions' => [],
+            'translations' => [1 => ['name' => 'Ручная', 'name_h1' => 'Ручная H1', 'meta_title' => '',
+                'meta_description' => '', 'meta_keywords' => '', 'annotation' => '', 'description' => '<p>старое</p>']],
+        ]);
+        $map = new MapEntityStub();
+        foreach ([
+            ['category', '6460', 3], ['category', '6464', 4], ['category', '6469', 5],
+            ['brand', '6', 5], ['brand', '7', 6], ['feature', '101', 7], ['feature', '102', 8],
+            ['feature_value', '101:9011', 42], ['feature_value', '101:9012', 43],
+            ['feature_value', '102:9021', 50], ['feature_value', '102:9022', 51],
+        ] as [$type, $externalId, $localId]) {
+            $map->add(['entity_type' => $type, 'external_id' => $externalId, 'local_id' => $localId,
+                'applied_hash' => 'seeded', 'image_state' => null]);
+        }
+        $applier = new FilterSeoApplier($capability, new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]));
+
+        // full: отчёт ровно как golden, записи в таблицах модуля.
+        $block = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+        $this->assertSame($this->report('full'), $block);
+        $l41 = $this->rows("SELECT id,category_id,brand_id,visible,robots,external_id FROM ok_format__seo_pages WHERE url='pedrollo-nerzhaveyushchie'")[0];
+        $this->assertSame(['4', '5', '1', 'index,follow', '41'],
+            [$l41['category_id'], $l41['brand_id'], $l41['visible'], $l41['robots'], $l41['external_id']]);
+        $this->assertSame([['feature_id' => '7', 'feature_value_id' => '42']],
+            $this->rows('SELECT feature_id,feature_value_id FROM ok_format__seo_pages_features WHERE page_id=' . $l41['id']));
+        $this->assertSame([['url' => 'nerzhaveyushchie-pedrollo']],
+            $this->rows('SELECT url FROM ok_format__seo_page_redirects WHERE page_id=' . $l41['id']));
+        $this->assertSame('44', $this->api()->getLanding($manual)['external_id'], 'ручная перенята под 44');
+        $this->assertSame('Поверхностные насосы Grundfos', $this->api()->getLanding($manual)['translations'][1]['name_h1']);
+        $general = $this->rows("SELECT id,category_id,scope FROM ok_format__seo_meta WHERE external_id='8'")[0];
+        $this->assertSame(['0', 'listed'], [$general['category_id'], $general['scope']]);
+        $this->assertSame(['3', '4', '5'], array_column($this->rows(
+            'SELECT category_id FROM ok_format__seo_meta_categories WHERE meta_id=' . $general['id'] . ' ORDER BY category_id'), 'category_id'));
+
+        // Повтор: ничего не пишется.
+        $before = $this->rows('SELECT * FROM ok_format__seo_pages ORDER BY id');
+        $again = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+        $this->assertSame(4, $again['landings']['unchanged']);
+        $this->assertSame(5, $again['meta']['unchanged']);
+        $this->assertSame($before, $this->rows('SELECT * FROM ok_format__seo_pages ORDER BY id'));
+
+        // empty: свои удалены, перенятая освобождена и осталась ручной с адресом.
+        $block = $applier->apply($this->stage('empty'), $this->staging, new MapGateway($map));
+        $this->assertSame($this->report('empty'), $block);
+        $this->assertSame([['id' => (string) $manual, 'url' => 'grundfos-poverhnostnye', 'external_id' => null]],
+            $this->rows('SELECT id,url,external_id FROM ok_format__seo_pages ORDER BY id'));
+        $this->assertSame(0, $this->countRows('SELECT COUNT(*) FROM ok_format__seo_meta'));
+        $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
+    }
+
+    /** @return array<string, mixed> манифест пакета с файлами SEO фильтра в staging */
+    private function stage(string $variant): array
+    {
+        foreach (Contract::FILTER_SEO_FILES as $name) {
+            copy(self::FIXTURES . $variant . '/' . $name, $this->staging . '/' . $name);
+        }
+
+        return json_decode((string) file_get_contents(self::FIXTURES . $variant . '/manifest.json'), true);
+    }
+
+    /** @return array<string, mixed> */
+    private function report(string $variant): array
+    {
+        return json_decode((string) file_get_contents(self::FIXTURES . $variant . '/apply-report.json'), true)['filter_seo'];
+    }
+}
