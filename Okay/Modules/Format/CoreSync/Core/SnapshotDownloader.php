@@ -108,7 +108,17 @@ class SnapshotDownloader
             }
 
             $checkpoints->setStatus($name, Contract::FILE_PENDING);
-            $this->downloadAndVerify($baseUrl, $channelCode, $token, $name, $expected, $destPath, $checkpoints, $file);
+            try {
+                $this->downloadAndVerify($baseUrl, $channelCode, $token, $name, $expected, $destPath, $checkpoints, $file);
+            } catch (Sha256MismatchException $e) {
+                // filter_seo: файл, не сошедшийся с манифестом, роняет только свой блок (контракт
+                // filter-seo/v1 раздел 3). Остальной снимок применяется, FilterSeoApplier сам
+                // перепроверит байты и отчитается invalid_row на весь файл.
+                if (!in_array($name, Contract::FILTER_SEO_FILES, true)) {
+                    throw $e;
+                }
+                $this->log('warning', 'CoreSync: файл SEO фильтра не прошёл проверку, блок filter_seo не применится: ' . $name);
+            }
         }
 
         return Contract::STATUS_DOWNLOADED;

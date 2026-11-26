@@ -18,8 +18,12 @@ class ManifestValidator
     /** @var array<int, array<string, mixed>> */
     private $manifestSchemas = [];
 
-    public function __construct(?string $schemaDir = null)
+    /** @var FilterSeoCapability|null null: ключ filter_seo не пускается никогда */
+    private $filterSeoCapability;
+
+    public function __construct(?string $schemaDir = null, ?FilterSeoCapability $filterSeoCapability = null)
     {
+        $this->filterSeoCapability = $filterSeoCapability;
         $v1 = $schemaDir ?? dirname(__DIR__) . '/schema/v1';
         $this->schemaDirs = [
             1 => $v1,
@@ -61,6 +65,11 @@ class ManifestValidator
         if (property_exists($native, Contract::MANIFEST_PRODUCT_DOCUMENTS_KEY)
             && !is_object($native->{Contract::MANIFEST_PRODUCT_DOCUMENTS_KEY})) {
             throw new ManifestException('product_documents манифеста должен быть JSON-объектом');
+        }
+
+        if (property_exists($native, Contract::MANIFEST_FILTER_SEO_KEY)
+            && !is_object($native->{Contract::MANIFEST_FILTER_SEO_KEY})) {
+            throw new ManifestException('filter_seo манифеста должен быть JSON-объектом');
         }
 
         if (property_exists($native, 'feature_lineage')) {
@@ -255,6 +264,10 @@ class ManifestValidator
             // product_documents_store 1.0.0: ключ вне vendored-схем V4/V5 (их golden не меняется).
             $allowedKeys[] = Contract::MANIFEST_PRODUCT_DOCUMENTS_KEY;
         }
+        if ($major === 5) {
+            // filter_seo 1.0.0: ключ вне vendored-схемы V5, допустимость решает assertFilterSeo().
+            $allowedKeys[] = Contract::MANIFEST_FILTER_SEO_KEY;
+        }
         $this->assertAllowedKeys($manifest, $allowedKeys, 'манифеста');
 
         foreach (['channel_code', 'generated_at', 'language', 'currency'] as $field) {
@@ -287,6 +300,7 @@ class ManifestValidator
             $this->assertV4Files($manifest['files']);
             $this->assertProductDocumentsMode($manifest);
         }
+        $this->assertFilterSeo($manifest, $major);
         $fileSchema = (array) ($properties['files']['items'] ?? []);
         $allowedFileKeys = array_keys((array) ($fileSchema['properties'] ?? []));
         foreach ($manifest['files'] as $i => $file) {
@@ -349,6 +363,50 @@ class ManifestValidator
                 if (array_key_exists('role', (array) $file)) {
                     throw new ManifestException('product_documents disabled: в пакете не должно быть документов');
                 }
+            }
+        }
+    }
+
+    /**
+     * filter_seo 1.0.0 (контракт b2bCRM docs/contracts/satellite/filter-seo/v1, раздел 2): ключ ровно
+     * {"version":"1.0.0"} только в V5 full и только при заявленной сайтом способности; тогда в files
+     * ровно по одной обычной записи filter-landings.ndjson.gz и filter-meta.ndjson.gz. Без ключа
+     * этих файлов в пакете быть не должно.
+     *
+     * @param array<string, mixed> $manifest
+     */
+    private function assertFilterSeo(array $manifest, int $major): void
+    {
+        $names = [];
+        foreach ((array) $manifest['files'] as $file) {
+            $name = ((array) $file)['name'] ?? null;
+            if (is_string($name) && in_array($name, Contract::FILTER_SEO_FILES, true)) {
+                $names[$name] = ($names[$name] ?? 0) + 1;
+                if (array_key_exists('role', (array) $file) || array_key_exists('kind', (array) $file)) {
+                    throw new ManifestException('filter_seo: файл ' . $name . ' должен быть обычной ndjson-записью');
+                }
+            }
+        }
+        if (!array_key_exists(Contract::MANIFEST_FILTER_SEO_KEY, $manifest)) {
+            if ($names !== []) {
+                throw new ManifestException('filter_seo: файлы SEO фильтра без ключа манифеста');
+            }
+
+            return;
+        }
+        if ($major !== 5 || ($manifest['sync_mode'] ?? null) !== Contract::SYNC_MODE_FULL) {
+            throw new ManifestException('filter_seo допустим только в снимке V5 full');
+        }
+        if ($this->filterSeoCapability === null || !$this->filterSeoCapability->declared()) {
+            throw new ManifestException('filter_seo: способность не заявлена сайтом');
+        }
+        $value = $manifest[Contract::MANIFEST_FILTER_SEO_KEY];
+        if (!is_array($value) || array_keys($value) !== ['version'] || $value['version'] !== Contract::FILTER_SEO_VERSION) {
+            throw new ManifestException('filter_seo манифеста не соответствует контракту 1.0.0');
+        }
+        foreach (Contract::FILTER_SEO_FILES as $name) {
+            if (($names[$name] ?? 0) !== 1) {
+                throw new ManifestException('filter_seo: в пакете нет ровно одного файла ' . $name);
             }
         }
     }

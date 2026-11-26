@@ -26,6 +26,9 @@ use Okay\Core\Database;
 use Okay\Core\QueryFactory;
 use Okay\Modules\Format\CoreSync\Core\BackgroundRun;
 use Okay\Modules\Format\CoreSync\Core\Describer;
+use Okay\Modules\Format\CoreSync\Core\FilterSeoCapability;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
 use Okay\Modules\Format\CoreSync\Core\ExchangeRetentionEvidence;
 use Okay\Modules\Format\CoreSync\Core\ExchangeRetentionManager;
 use Okay\Modules\Format\CoreSync\Core\CategoryV2Validator;
@@ -67,9 +70,33 @@ return [
             new SR(LoggerInterface::class),
         ],
     ],
+    // Готовность Format/SeoFilter для способности filter_seo: ExchangeApi берётся лениво через
+    // ServiceLocator (сервис есть только у запущенного модуля), поэтому аргументов нет.
+    FilterSeoCapability::class => [
+        'class' => FilterSeoCapability::class,
+        'arguments' => [],
+    ],
+    FilterSeoSiteReader::class => [
+        'class' => FilterSeoSiteReader::class,
+        'arguments' => [
+            new SR(EntityFactory::class),
+            new SR(ProductContentLanguageCatalog::class),
+        ],
+    ],
+    FilterSeoApplier::class => [
+        'class' => FilterSeoApplier::class,
+        'arguments' => [
+            new SR(FilterSeoCapability::class),
+            new SR(FilterSeoSiteReader::class),
+            new SR(LoggerInterface::class),
+        ],
+    ],
     ManifestValidator::class => [
         'class' => ManifestValidator::class,
-        'arguments' => [],
+        'arguments' => [
+            null,
+            new SR(FilterSeoCapability::class),
+        ],
     ],
     ProductContentLanguageCatalog::class => [
         'class' => ProductContentLanguageCatalog::class,
@@ -128,6 +155,7 @@ return [
             new SR(ManifestValidator::class),
             new SR(ProductContentLanguageCatalog::class),
             new SR(BackgroundRun::class),
+            new SR(FilterSeoCapability::class),
         ],
     ],
     BackgroundRun::class => [
@@ -256,6 +284,7 @@ return [
             null,
             new SR(VariantInventoryStore::class),
             new SR(ProductDocumentStore::class),
+            new SR(FilterSeoApplier::class),
         ],
     ],
     ArtifactDownloader::class => [

@@ -45,6 +45,21 @@ class Contract
     const PRODUCT_DOCUMENT_STATE_PENDING = 'pending';
     const PRODUCT_DOCUMENTS_MAX_PER_PRODUCT = 8;
 
+    /**
+     * SEO фильтра (filter_seo 1.0.0, истина в b2bCRM docs/contracts/satellite/filter-seo/v1).
+     * Способность заявляется только при совместимом Format/SeoFilter ({@see FilterSeoCapability});
+     * тогда манифест V5 full несёт ключ filter_seo и два обычных ndjson-файла. Типы карты владения
+     * filter_landing / filter_meta, ключ = external_id строки.
+     */
+    const FILTER_SEO_CAPABILITY = 'filter_seo';
+    const FILTER_SEO_VERSION = '1.0.0';
+    const MANIFEST_FILTER_SEO_KEY = 'filter_seo';
+    const FILTER_SEO_LANDINGS_FILE = 'filter-landings.ndjson.gz';
+    const FILTER_SEO_META_FILE = 'filter-meta.ndjson.gz';
+    const FILTER_SEO_FILES = [self::FILTER_SEO_LANDINGS_FILE, self::FILTER_SEO_META_FILE];
+    const ENTITY_FILTER_LANDING = 'filter_landing';
+    const ENTITY_FILTER_META = 'filter_meta';
+
     /** Поле настроек модуля: сколько байт документов качать за один обмен (остаток в следующих). */
     const SETTINGS_DOCUMENTS_MAX_BYTES_FIELD = 'documents_max_bytes_per_exchange';
     const DOCUMENTS_MAX_BYTES_DEFAULT = 536870912;
@@ -333,6 +348,8 @@ class Contract
         self::ENTITY_PRODUCT,
         self::ENTITY_VARIANT,
         self::ENTITY_REDIRECT,
+        self::ENTITY_FILTER_LANDING,
+        self::ENTITY_FILTER_META,
     ];
 
     /**

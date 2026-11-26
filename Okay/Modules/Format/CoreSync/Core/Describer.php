@@ -54,17 +54,22 @@ class Describer
     /** @var BackgroundRun|null null: способность core_triggered_runs не объявляется */
     private $backgroundRun;
 
+    /** @var FilterSeoCapability|null null: способность filter_seo не объявляется */
+    private $filterSeoCapability;
+
     public function __construct(
         Settings $settings,
         ManifestValidator $manifestValidator,
         ProductContentLanguageCatalog $productContentLanguageCatalog,
-        ?BackgroundRun $backgroundRun = null
+        ?BackgroundRun $backgroundRun = null,
+        ?FilterSeoCapability $filterSeoCapability = null
     )
     {
         $this->settings = $settings;
         $this->manifestValidator = $manifestValidator;
         $this->productContentLanguageCatalog = $productContentLanguageCatalog;
         $this->backgroundRun = $backgroundRun;
+        $this->filterSeoCapability = $filterSeoCapability;
     }
 
     /**
@@ -142,6 +147,12 @@ class Describer
             $capabilities[Contract::CORE_TRIGGERED_RUNS_CAPABILITY] = [
                 'version' => Contract::CORE_TRIGGERED_RUNS_CAPABILITY_VERSION,
             ];
+        }
+
+        // SEO фильтра: только при совместимом Format/SeoFilter. Снятие модуля снимает способность
+        // при следующем describe, записи обмена в его таблицах остаются (контракт filter_seo §1.3).
+        if ($this->filterSeoCapability !== null && $this->filterSeoCapability->declared()) {
+            $capabilities[Contract::FILTER_SEO_CAPABILITY] = FilterSeoCapability::value();
         }
 
         return [
