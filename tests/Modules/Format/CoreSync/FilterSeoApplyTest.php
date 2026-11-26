@@ -206,6 +206,93 @@ class FilterSeoApplyTest extends TestCase
         $this->assertSame([], $env->map->find(['entity_type' => 'filter_meta']));
     }
 
+    public function testManualLandingIsUntouchedWhenAdoptionReservationCannotBeWritten(): void
+    {
+        $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
+        $original = $this->api->getLanding($manual);
+        $env = $this->env();
+        $manifest = $this->stageOnlyAdoption();
+        $env->map->throwOnPhase = 'add';
+
+        [, $stats] = $this->runApply($env, $manifest);
+
+        $this->assertSame(1, $stats->toArray()['filter_seo']['landings']['failed']);
+        $this->assertSame($original, $this->api->getLanding($manual));
+        $this->assertNull($env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '44']) ?: null);
+    }
+
+    public function testAdoptionFinalizationFailureIsRetriedAndRemovalReleasesTheManualLanding(): void
+    {
+        $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
+        $env = $this->env();
+        $manifest = $this->stageOnlyAdoption();
+        $env->map->throwOnPhase = 'update';
+
+        [, $failed] = $this->runApply($env, $manifest);
+
+        $this->assertSame(1, $failed->toArray()['filter_seo']['landings']['failed']);
+        $this->assertSame('44', $this->api->getLanding($manual)['external_id']);
+        $this->assertNotEmpty($env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '44'])->image_state);
+        [, $retried] = $this->runApply($env, $manifest);
+        $this->assertSame(1, $retried->toArray()['filter_seo']['landings']['adopted']);
+        $this->assertSame('adopted', $retried->toArray()['filter_seo']['issues'][0]['code']);
+
+        $this->stage('empty');
+        [, $removed] = $this->runApply($env, $this->manifest('empty'));
+        $this->assertSame(1, $removed->toArray()['filter_seo']['landings']['released']);
+        $this->assertSame(0, $removed->toArray()['filter_seo']['landings']['deleted']);
+        $this->assertSame(self::MANUAL_SLUG, $this->api->getLanding($manual)['url']);
+        $this->assertNull($this->api->getLanding($manual)['external_id']);
+    }
+
+    public function testRemovalBeforeFinalizationRetryStillReleasesTheManualLanding(): void
+    {
+        $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
+        $env = $this->env();
+        $manifest = $this->stageOnlyAdoption();
+        $env->map->throwOnPhase = 'update';
+
+        [, $failed] = $this->runApply($env, $manifest);
+        $this->assertSame(1, $failed->toArray()['filter_seo']['landings']['failed']);
+        $adoptedContent = $this->api->getLanding($manual);
+        $this->assertSame('44', $adoptedContent['external_id']);
+
+        $this->stage('empty');
+        [, $removed] = $this->runApply($env, $this->manifest('empty'));
+
+        $this->assertSame(1, $removed->toArray()['filter_seo']['landings']['released']);
+        $this->assertSame(0, $removed->toArray()['filter_seo']['landings']['deleted']);
+        $this->assertSame(array_merge($adoptedContent, ['external_id' => null]), $this->api->getLanding($manual));
+    }
+
+    public function testAbandonedAdoptionReservationDoesNotModifyTheStillManualLanding(): void
+    {
+        $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
+        $original = $this->api->getLanding($manual);
+        $env = $this->env();
+        $manifest = $this->stageOnlyAdoption();
+        $this->api->failOn['saveLanding'] = new FakeSeoFilterExchangeException('injected');
+
+        [, $failed] = $this->runApply($env, $manifest);
+        $this->assertSame(1, $failed->toArray()['filter_seo']['landings']['failed']);
+        $this->assertNotEmpty($env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '44']));
+        $this->stage('empty');
+        [, $removed] = $this->runApply($env, $this->manifest('empty'));
+
+        $this->assertSame($original, $this->api->getLanding($manual));
+        $this->assertNotContains('releaseLanding:' . $manual, $this->api->writes);
+        $this->assertSame(0, $removed->toArray()['filter_seo']['landings']['released']);
+        $this->assertNull($env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '44']) ?: null);
+    }
+
+    private function stageOnlyAdoption(): array
+    {
+        $this->stage('full');
+        $lines = $this->lines('full', Contract::FILTER_SEO_LANDINGS_FILE);
+
+        return $this->replaceFile('full', Contract::FILTER_SEO_LANDINGS_FILE, [$lines[3]]);
+    }
+
     /** Флаг adopt_existing без факта перенятия (ручной страницы не было): удаление обычное. */
     public function testAdoptFlagWithoutAdoptionDeletesNormally(): void
     {
@@ -544,12 +631,12 @@ class FilterSeoApplyTest extends TestCase
         $template = json_decode($lines[4], true); // 45: две несопоставленные ссылки
         $extra = [];
         for ($i = 0; $i < 30; $i++) {
-            $template['external_id'] = (string) (50 + $i);
+            $template['external_id'] = (string) (1 + $i);
             $template['data']['slug'] = 'extra-' . $i;
             $template['hash'] = FilterSeoRowValidator::canonicalHash($template['data']);
             $extra[] = json_encode($template, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
-        $manifest = $this->replaceFile('full', Contract::FILTER_SEO_LANDINGS_FILE, array_merge(array_slice($lines, 0, 4), $extra));
+        $manifest = $this->replaceFile('full', Contract::FILTER_SEO_LANDINGS_FILE, array_merge($extra, array_slice($lines, 0, 4)));
 
         [, $stats] = $this->runApply($env, $manifest);
 

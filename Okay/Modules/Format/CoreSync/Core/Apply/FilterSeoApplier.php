@@ -15,6 +15,7 @@ use Psr\Log\LoggerInterface;
  * filter_landing / filter_meta; ручные записи модуля не меняются и не удаляются, кроме явного
  * перенятия посадочной (`adopt_existing`). Признак перенятия хранится в карте (image_state = adopted):
  * перенятая страница при исчезновении строки освобождается, а не удаляется.
+ * adoption_pending сохраняет происхождение до записи SeoFilter и позволяет завершить повтор.
  *
  * Строка карты хранит в applied_hash отпечаток sha256(хэш строки | переведённые местные номера и
  * решения сайта): совпал = unchanged без записи; несопоставленная ссылка = отпечаток стирается, и
@@ -25,6 +26,7 @@ use Psr\Log\LoggerInterface;
 class FilterSeoApplier
 {
     const MAP_ADOPTED = 'adopted';
+    const MAP_ADOPTION_PENDING = 'adoption_pending';
     const REF_SEOFILTER_UNAVAILABLE = 'seofilter_unavailable';
     const REASON_NOT_FOUND = 'not_found';
     const REASON_SLUG_TAKEN_BY_CATEGORY = 'slug_taken_by_category';
@@ -192,9 +194,19 @@ class FilterSeoApplier
         $slug = $data['slug'];
 
         $mapRow = $this->map->find(Contract::ENTITY_FILTER_LANDING, $externalId);
-        $own = null;
-        if ($mapRow !== null && $this->api->getLanding((int) $mapRow->local_id) !== null) {
-            $own = (int) $mapRow->local_id;
+        $mapped = $mapRow === null ? null : $this->api->getLanding((int) $mapRow->local_id);
+        $pendingAdoption = $mapRow !== null && ($mapRow->image_state ?? null) === self::MAP_ADOPTION_PENDING;
+        $mappedExternalId = (string) ($mapped['external_id'] ?? '');
+        $own = $mapped !== null && (!$pendingAdoption || $mappedExternalId === $externalId)
+            ? (int) $mapRow->local_id
+            : null;
+
+        if ($pendingAdoption && $own === null
+            && ($mapped === null || $mappedExternalId !== '' || $mapped['url'] !== $slug || !$data['adopt_existing'])) {
+            // The reservation is no longer for this manual landing. Re-evaluate normal ownership.
+            $this->map->removeChecked($mapRow);
+            $mapRow = null;
+            $pendingAdoption = false;
         }
 
         // Перевод номеров ядра: каждая несопоставленная ссылка — свой issue.
@@ -307,20 +319,30 @@ class FilterSeoApplier
         ];
         $digest = $this->digest($line['hash'], $write);
         $outcome = $siteReason !== null ? 'disabled' : null;
-        if ($own !== null && $mapRow !== null && (string) $mapRow->applied_hash === $digest) {
+        if ($own !== null && !$pendingAdoption && $mapRow !== null && (string) $mapRow->applied_hash === $digest) {
             return $outcome ?? 'unchanged';
         }
 
         if ($adoptId !== null) {
-            // Прежнее содержимое ручной строки в журнал: перенятие можно откатить руками.
-            $this->info('CoreSync filter_seo: перенята ручная посадочная ' . $slug . ' (id ' . $adoptId
+            // Keep the manual provenance durable before ExchangeApi marks the page as managed.
+            $this->recordMap(Contract::ENTITY_FILTER_LANDING, $externalId, $mapRow, $adoptId, '', self::MAP_ADOPTION_PENDING);
+            $mapRow = $this->map->find(Contract::ENTITY_FILTER_LANDING, $externalId);
+            if ($mapRow === null || (int) $mapRow->local_id !== $adoptId
+                || ($mapRow->image_state ?? null) !== self::MAP_ADOPTION_PENDING) {
+                throw new \RuntimeException('CoreSync filter_seo: adoption reservation readback mismatch');
+            }
+            $this->info('CoreSync filter_seo: перенятие ручной посадочной ' . $slug . ' (id ' . $adoptId
                 . ') под запись ядра ' . $externalId . ', прежнее содержимое: '
                 . json_encode($this->api->getLanding($adoptId), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
         }
         $localId = (int) $this->api->saveLanding($target, $write);
 
-        if ($adoptId !== null) {
+        if ($adoptId !== null || ($pendingAdoption && $own !== null)) {
             $this->recordMap(Contract::ENTITY_FILTER_LANDING, $externalId, $mapRow, $localId, $digest, self::MAP_ADOPTED);
+            $saved = $this->map->find(Contract::ENTITY_FILTER_LANDING, $externalId);
+            if ($saved === null || ($saved->image_state ?? null) !== self::MAP_ADOPTED) {
+                throw new \RuntimeException('CoreSync filter_seo: adoption finalization readback mismatch');
+            }
             $this->report->issue($kind, $externalId, 'adopted', $slug);
 
             return 'adopted';
@@ -437,9 +459,16 @@ class FilterSeoApplier
         if ($row === null) {
             return;
         }
-        if ($type === Contract::ENTITY_FILTER_LANDING && (string) ($row->image_state ?? '') === self::MAP_ADOPTED) {
+        $state = (string) ($row->image_state ?? '');
+        if ($type === Contract::ENTITY_FILTER_LANDING
+            && in_array($state, [self::MAP_ADOPTED, self::MAP_ADOPTION_PENDING], true)) {
             // Перенятая страница остаётся ручной с прежним адресом и последним содержимым.
             $landing = $this->api->getLanding($localId);
+            if ($state === self::MAP_ADOPTION_PENDING && (string) ($landing['external_id'] ?? '') !== $externalId) {
+                $this->map->removeChecked($row);
+
+                return;
+            }
             $this->tolerateNotFound(function () use ($localId): void {
                 $this->api->releaseLanding($localId);
             });
