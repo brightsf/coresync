@@ -582,6 +582,123 @@ class FilterSeoApplyTest extends TestCase
         $this->assertSame($writes, $this->api->writes);
     }
 
+    /**
+     * План сайта свёл свойства ядра 101 и 102 в одно местное: "101 И 102" невыразимо. Новые посадочная
+     * 43 и мета feature_feature 10 не создаются, ref = номера ядра по возрастанию; посадочная и мета
+     * одного свойства не задеты. Kill-проба: применять запись при сведении -> красный.
+     */
+    public function testMergedFeaturesSkipNewRecordsAndKeepSingleFeatureOnes(): void
+    {
+        $env = $this->env();
+        $merged = $this->localId($env, 'feature', '101');
+        $this->remap($env, 'feature', '102', $merged);
+        $this->stage('full');
+
+        [, $stats] = $this->runApply($env, $this->manifest('full'));
+
+        $block = $stats->toArray()['filter_seo'];
+        $this->assertNull($this->api->landingByExternal('43'));
+        $this->assertNull($this->api->metaByExternal('10'));
+        $this->assertContains(['file' => 'landings', 'external_id' => '43', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
+        $this->assertContains(['file' => 'meta', 'external_id' => '10', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
+        $this->assertEmpty($env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '43']), 'хэш не запомнен');
+        $this->assertEmpty($env->map->findOne(['entity_type' => 'filter_meta', 'external_id' => '10']));
+        $this->assertSame(2, $block['landings']['skipped'], '43 и 45');
+        $this->assertSame(3, $block['landings']['created']);
+        $this->assertSame(1, $block['meta']['skipped']);
+        $this->assertSame(4, $block['meta']['created']);
+        $this->assertSame($merged, $this->api->landingByExternal('42')['conditions'][0]['feature_id'], 'одно свойство не задето');
+        $this->assertSame($merged, $this->api->metaByExternal('7')['feature_id']);
+        $this->assertSame($merged, $this->api->metaByExternal('11')['feature_id']);
+        $this->assertNotNull($this->api->metaByExternal('9'), 'brand_feature не задета');
+    }
+
+    /**
+     * Сведение после применения, значения сошлись в одно местное: своя посадочная и мета выключаются
+     * с feature_merged без перезаписи, хэш стёрт; повтор снова disabled без сохранения; смена плана
+     * возвращает запись.
+     */
+    public function testMergedFeaturesDisableAppliedRecordsWithoutRewriteAndRecoverOnPlanChange(): void
+    {
+        $env = $this->env();
+        $this->stage('full');
+        $this->runApply($env, $this->manifest('full'));
+        $landing = $this->api->landingByExternal('43');
+        $meta = $this->api->metaByExternal('10');
+        $feature102 = $this->localId($env, 'feature', '102');
+        $value9021 = $this->localId($env, 'feature_value', '102:9021');
+        $this->remap($env, 'feature', '102', $this->localId($env, 'feature', '101'));
+        $this->remap($env, 'feature_value', '102:9021', $this->localId($env, 'feature_value', '101:9012'));
+
+        [, $stats] = $this->runApply($env, $this->manifest('full'));
+
+        $block = $stats->toArray()['filter_seo'];
+        $after = $this->api->landingByExternal('43');
+        $this->assertSame(1, $block['landings']['disabled']);
+        $this->assertSame(1, $block['meta']['disabled']);
+        $this->assertFalse($after['visible']);
+        $this->assertSame('feature_merged', $after['disabled_reason']);
+        $this->assertSame($landing['conditions'], $after['conditions'], 'условия не тронуты');
+        $metaAfter = $this->api->metaByExternal('10');
+        $this->assertFalse($metaAfter['enabled']);
+        $this->assertSame('feature_merged', $metaAfter['disabled_reason']);
+        $this->assertSame([$meta['feature_id'], $meta['second_feature_id']], [$metaAfter['feature_id'], $metaAfter['second_feature_id']]);
+        $this->assertContains(['file' => 'landings', 'external_id' => '43', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
+        $this->assertContains(['file' => 'meta', 'external_id' => '10', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
+        $this->assertSame('', (string) $env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '43'])->applied_hash);
+        $this->assertSame('', (string) $env->map->findOne(['entity_type' => 'filter_meta', 'external_id' => '10'])->applied_hash);
+
+        $writes = count($this->api->writes);
+        [, $repeat] = $this->runApply($env, $this->manifest('full'));
+        $this->assertSame(1, $repeat->toArray()['filter_seo']['landings']['disabled']);
+        $this->assertSame(1, $repeat->toArray()['filter_seo']['meta']['disabled']);
+        $saves = array_slice($this->api->writes, $writes);
+        $this->assertNotContains('saveLanding:' . $landing['id'], $saves);
+        $this->assertNotContains('saveMeta:' . $meta['id'], $saves);
+        $this->assertSame($landing['conditions'], $this->api->landingByExternal('43')['conditions']);
+
+        $this->remap($env, 'feature', '102', $feature102);
+        $this->remap($env, 'feature_value', '102:9021', $value9021);
+        [, $recovered] = $this->runApply($env, $this->manifest('full'));
+        $this->assertSame(0, $recovered->toArray()['filter_seo']['landings']['disabled']);
+        $this->assertSame($landing, $this->api->landingByExternal('43'));
+        $this->assertTrue($this->api->metaByExternal('10')['enabled']);
+    }
+
+    /**
+     * ref = все номера ядра группы по возрастанию как чисел, не по порядку полей строки и не как строк:
+     * мета 102+99 и посадочная из трёх свойств в одно. Kill-проба: ref без сортировки -> красный.
+     */
+    public function testMergedFeatureRefListsWholeGroupInNumericOrder(): void
+    {
+        $env = $this->env();
+        $merged = $this->localId($env, 'feature', '101');
+        $this->remap($env, 'feature', '102', $merged);
+        $this->remap($env, 'feature', '99', $merged);
+        $this->remap($env, 'feature_value', '99:9991', $this->localId($env, 'feature_value', '101:9011'));
+        $this->stage('full');
+        $manifest = $this->manifestWithEdits([
+            Contract::FILTER_SEO_LANDINGS_FILE => ['43' => static function (array $data): array {
+                array_unshift($data['conditions'], ['feature_external_id' => '99', 'value_external_ids' => ['9991']]);
+
+                return $data;
+            }],
+            Contract::FILTER_SEO_META_FILE => ['10' => static function (array $data): array {
+                $data['feature_external_id'] = '102';
+                $data['second_feature_external_id'] = '99';
+
+                return $data;
+            }],
+        ]);
+
+        [, $stats] = $this->runApply($env, $manifest);
+
+        $issues = $stats->toArray()['filter_seo']['issues'];
+        $this->assertContains(['file' => 'landings', 'external_id' => '43', 'code' => 'unmapped_feature', 'ref' => '99+101+102'], $issues);
+        $this->assertContains(['file' => 'meta', 'external_id' => '10', 'code' => 'unmapped_feature', 'ref' => '99+102'], $issues);
+        $this->assertSame(0, $stats->toArray()['filter_seo']['meta']['failed']);
+    }
+
     public function testFeatureNotFilterableWritesLandingDisabled(): void
     {
         $env = $this->env();
@@ -925,6 +1042,46 @@ class FilterSeoApplyTest extends TestCase
         unset($file);
 
         return $manifest;
+    }
+
+    /**
+     * Файлы SEO фильтра golden с правкой отдельных строк (hash пересчитывается), манифест с их sha256.
+     *
+     * @param array<string, array<string, callable(array<string, mixed>):array<string, mixed>>> $edits
+     * @return array<string, mixed>
+     */
+    private function manifestWithEdits(array $edits): array
+    {
+        $manifest = $this->manifest('full');
+        foreach ($edits as $name => $rows) {
+            $lines = $this->lines('full', $name);
+            foreach ($lines as $i => $line) {
+                $row = json_decode($line, true);
+                if (isset($rows[$row['external_id']])) {
+                    $row['data'] = $rows[$row['external_id']]($row['data']);
+                    $row['hash'] = FilterSeoRowValidator::canonicalHash($row['data']);
+                    $lines[$i] = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                }
+            }
+            $gz = (string) gzencode(implode("\n", $lines) . "\n");
+            file_put_contents($this->stagingDir . '/' . $name, $gz);
+            foreach ($manifest['files'] as &$file) {
+                if ($file['name'] === $name) {
+                    $file['sha256'] = hash('sha256', $gz);
+                    $file['bytes'] = strlen($gz);
+                }
+            }
+            unset($file);
+        }
+
+        return $manifest;
+    }
+
+    private function remap(object $env, string $type, string $externalId, int $localId): void
+    {
+        $this->removeMap($env, $type, $externalId);
+        $env->map->add(['entity_type' => $type, 'external_id' => $externalId, 'local_id' => $localId,
+            'applied_hash' => 'remapped', 'image_state' => null]);
     }
 
     private function localId(object $env, string $type, string $externalId): int

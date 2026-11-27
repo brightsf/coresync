@@ -89,6 +89,34 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
     }
 
+    /** Свойства ядра 101 и 102 сведены в местное 7 после применения: настоящий API принимает feature_merged. */
+    public function testMergedFeaturesDisableOwnRecordsWithFeatureMergedReason(): void
+    {
+        $map = $this->seedMap();
+        $applier = $this->applier();
+        $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+        $conditions = 'SELECT feature_id,feature_value_id FROM ok_format__seo_pages_features f'
+            . " JOIN ok_format__seo_pages p ON p.id=f.page_id WHERE p.external_id='43' ORDER BY feature_id";
+        $before = $this->rows($conditions);
+        foreach ($map->rows as $id => $row) {
+            if ($row['entity_type'] === 'feature' && $row['external_id'] === '102') {
+                $map->rows[$id]['local_id'] = 7;
+            }
+        }
+
+        $block = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+
+        $this->assertSame(1, $block['landings']['disabled']);
+        $this->assertSame(1, $block['meta']['disabled']);
+        $this->assertContains(['file' => 'landings', 'external_id' => '43', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
+        $this->assertContains(['file' => 'meta', 'external_id' => '10', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
+        $this->assertSame([['visible' => '0', 'disabled_reason' => 'feature_merged']],
+            $this->rows("SELECT visible,disabled_reason FROM ok_format__seo_pages WHERE external_id='43'"));
+        $this->assertSame([['enabled' => '0', 'disabled_reason' => 'feature_merged', 'feature_id' => '7', 'second_feature_id' => '8']],
+            $this->rows("SELECT enabled,disabled_reason,feature_id,second_feature_id FROM ok_format__seo_meta WHERE external_id='10'"));
+        $this->assertSame($before, $this->rows($conditions), 'условия не перезаписаны');
+    }
+
     public function testAdoptionMapFailuresBeforeAndAfterRealLandingWrite(): void
     {
         $api = $this->api();

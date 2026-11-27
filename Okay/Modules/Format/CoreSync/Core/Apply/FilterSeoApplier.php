@@ -21,6 +21,11 @@ use Psr\Log\LoggerInterface;
  * решения сайта): совпал = unchanged без записи; несопоставленная ссылка = отпечаток стирается, и
  * следующий обмен повторит попытку.
  *
+ * Сведённые свойства: если два разных свойства ядра записи переводятся в одно местное (план сайта
+ * свёл A и B в F), условие "A И B" на сайте невыразимо. Запись не применяется так же, как при
+ * несопоставленной ссылке: issue unmapped_feature с ref "A+B" (номера ядра по возрастанию), своя
+ * выключается с disabled_reason = feature_merged, отпечаток стирается.
+ *
  * Ошибки не выходят наружу: результат всегда блок stats.filter_seo, применение снимка не падает.
  */
 class FilterSeoApplier
@@ -31,6 +36,7 @@ class FilterSeoApplier
     const REASON_NOT_FOUND = 'not_found';
     const REASON_SLUG_TAKEN_BY_CATEGORY = 'slug_taken_by_category';
     const REASON_FEATURE_NOT_FILTERABLE = 'feature_not_filterable';
+    const REASON_FEATURE_MERGED = 'feature_merged';
 
     /** @var FilterSeoCapability */
     private $capability;
@@ -264,15 +270,21 @@ class FilterSeoApplier
             sort($valueIds, SORT_NUMERIC);
             $conditions[] = ['feature_id' => $featureId, 'value_ids' => $valueIds, 'external' => $feature];
         }
-        if ($unmapped !== []) {
+        $merged = self::mergedFeatures(array_map(static function (array $condition): array {
+            return [$condition['external'], $condition['feature_id']];
+        }, $conditions));
+        if ($unmapped !== [] || $merged !== []) {
             foreach ($unmapped as $issue) {
                 $this->report->issue($kind, $externalId, $issue[0], $issue[1]);
+            }
+            foreach ($merged as $ref) {
+                $this->report->issue($kind, $externalId, 'unmapped_feature', $ref);
             }
             if ($own === null) {
                 return 'skipped';
             }
             // Своя запись выключается без перезаписи условий; отпечаток стирается для повтора.
-            $this->api->setLandingVisibility($own, false, $unmapped[0][0]);
+            $this->api->setLandingVisibility($own, false, $unmapped[0][0] ?? self::REASON_FEATURE_MERGED);
             $this->map->recordUpdateChecked($mapRow, $own, '', $mapRow->image_state ?? null);
 
             return 'disabled';
@@ -438,14 +450,22 @@ class FilterSeoApplier
         $secondId = $data['second_feature_external_id'] === null
             ? null
             : $this->local(Contract::ENTITY_FEATURE, $data['second_feature_external_id'], 'unmapped_feature', $unmapped);
-        if ($unmapped !== []) {
+        // feature_feature с "любым" вторым свойством и мета одного свойства сведения не касаются.
+        $merged = $secondId === null ? [] : self::mergedFeatures([
+            [$data['feature_external_id'], $featureId],
+            [$data['second_feature_external_id'], $secondId],
+        ]);
+        if ($unmapped !== [] || $merged !== []) {
             foreach ($unmapped as $issue) {
                 $this->report->issue($kind, $externalId, $issue[0], $issue[1]);
+            }
+            foreach ($merged as $ref) {
+                $this->report->issue($kind, $externalId, 'unmapped_feature', $ref);
             }
             if ($own === null) {
                 return 'skipped';
             }
-            $this->api->setMetaEnabled($own, false, $unmapped[0][0]);
+            $this->api->setMetaEnabled($own, false, $unmapped[0][0] ?? self::REASON_FEATURE_MERGED);
             $this->map->recordUpdateChecked($mapRow, $own, '', null);
 
             return 'disabled';
@@ -564,6 +584,34 @@ class FilterSeoApplier
         }
 
         return $localId;
+    }
+
+    /**
+     * Группы разных свойств ядра, переведённых в одно местное свойство. Несопоставленные (0) не в счёт:
+     * о них уже есть свой issue.
+     *
+     * @param array<int, array{0: string, 1: int}> $features [номер ядра, местный номер]
+     * @return array<int, string> ref каждой группы: номера ядра через "+" по возрастанию как чисел
+     */
+    private static function mergedFeatures(array $features): array
+    {
+        $groups = [];
+        foreach ($features as [$external, $localId]) {
+            if ($localId > 0) {
+                $groups[$localId][$external] = $external;
+            }
+        }
+        $refs = [];
+        foreach ($groups as $externals) {
+            if (count($externals) < 2) {
+                continue;
+            }
+            $externals = array_values($externals);
+            usort($externals, [FilterSeoRowValidator::class, 'compareIds']);
+            $refs[] = implode('+', $externals);
+        }
+
+        return $refs;
     }
 
     /** Другая строка карты того же типа уже держит этот местный номер. */
