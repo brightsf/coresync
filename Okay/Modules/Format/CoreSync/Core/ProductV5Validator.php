@@ -23,7 +23,8 @@ class ProductV5Validator
         array $documents,
         ?string $rawJson = null,
         bool $allowVariantPriceHold = false,
-        ?string $documentsMode = null
+        ?string $documentsMode = null,
+        bool $variantOldPrice = false
     ): array {
         $pairs = $line['data']['feature_values'] ?? null;
         if (!is_array($pairs) || !Contract::isList($pairs)) {
@@ -55,6 +56,14 @@ class ProductV5Validator
                 VariantInventory::replacement($variant['inventory']);
                 unset($normalized['data']['variants'][$index]['inventory']);
             }
+            // old_price (variant_old_price 1.0.0) вне строгой vendored-схемы V5: без ключа манифеста
+            // = ошибка файла; форму и валюту Applier проверяет как ошибку строки (VariantOldPrice).
+            if (is_array($variant) && array_key_exists(Contract::VARIANT_OLD_PRICE_FIELD, $variant)) {
+                if (!$variantOldPrice) {
+                    throw new ManifestException('product v5 variant old_price без ключа манифеста variant_old_price');
+                }
+                unset($normalized['data']['variants'][$index][Contract::VARIANT_OLD_PRICE_FIELD]);
+            }
         }
         $normalizedRaw = null;
         if ($rawJson !== null) {
@@ -75,6 +84,9 @@ class ProductV5Validator
                             throw new ManifestException('Invalid variant inventory JSON shape');
                         }
                         unset($variant->inventory);
+                    }
+                    if (is_object($variant) && property_exists($variant, Contract::VARIANT_OLD_PRICE_FIELD)) {
+                        unset($variant->{Contract::VARIANT_OLD_PRICE_FIELD});
                     }
                 }
             }

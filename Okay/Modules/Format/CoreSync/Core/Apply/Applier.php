@@ -28,6 +28,7 @@ use Okay\Modules\Format\CoreSync\Core\ProductV4Validator;
 use Okay\Modules\Format\CoreSync\Core\ProductV5Validator;
 use Okay\Modules\Format\CoreSync\Core\VariantInventory;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
+use Okay\Modules\Format\CoreSync\Core\VariantOldPrice;
 use Okay\Modules\Format\CoreSync\Core\FeatureV5Validator;
 use Okay\Modules\Format\CoreSync\Core\FeatureLineageValidator;
 use Okay\Modules\Format\CoreSync\Entities\CoreSyncImagesEntity;
@@ -190,6 +191,8 @@ class Applier
     private $variantInventoryStore;
     private $inventoryVariantProducts = [];
     private $snapshotVariantIds = [];
+    /** @var bool манифест V5 full/price_stock несёт variant_old_price 1.0.0: строки вариантов могут нести old_price */
+    private $variantOldPrice = false;
 
     public function __construct(
         EntityFactory $entityFactory,
@@ -300,6 +303,10 @@ class Applier
         $this->sourceInstance = $sourceInstance ?? (string) ($config[Contract::SETTINGS_SOURCE_INSTANCE_FIELD] ?? '');
         $mode = (string) ($manifest['sync_mode'] ?? Contract::SYNC_MODE_FULL);
         $fullV5 = $this->schemaMajor === 5 && $mode === Contract::SYNC_MODE_FULL;
+        $this->variantOldPrice = $this->schemaMajor === 5
+            && in_array($mode, [Contract::SYNC_MODE_FULL, Contract::SYNC_MODE_PRICE_STOCK], true)
+            && Contract::variantOldPriceDeclared($manifest);
+        $stats->variantOldPrice = $this->variantOldPrice;
         $channelCode = (string) ($config['channel_code'] ?? '');
         $scopePlan = null;
         $scopePlanError = null;
@@ -794,7 +801,8 @@ class Applier
                             $this->manifestDocuments,
                             $rawJson,
                             $allowVariantPriceHold,
-                            $this->documentsMode
+                            $this->documentsMode,
+                            $this->variantOldPrice
                         )
                         : ($this->schemaMajor === 4
                         ? $this->productV4Validator->validate(
@@ -3009,6 +3017,11 @@ class Applier
                 continue;
             }
             $seenVariants[] = $variantExternal;
+            // Ошибка old_price = ошибка строки: вариант не применяется (и не обнуляется как пропавший).
+            $oldPrice = $this->variantOldPrice($variant, $variantExternal, $stats);
+            if ($oldPrice === null) {
+                continue;
+            }
             if (array_key_exists('inventory', $variant)) {
                 $target = $this->map->findEntityOne($this->variantsEntity, ['id' => (int) $variantRow->local_id]);
                 if ($target === false || (int) $target->product_id !== (int) $productRow->local_id) {
@@ -3060,6 +3073,7 @@ class Applier
                     'stock' => $fields['stock'],
                     'currency_id' => (int) $currencyId,
                 ];
+                $fields = $this->withOldPrice($fields, $oldPrice, $stats);
             }
             $this->variantsEntity->update((int) $variantRow->local_id, $fields);
             $this->map->setHash($variantRow, $hash);
@@ -4621,6 +4635,14 @@ class Applier
                 continue;
             }
             $snapshotIds[$variantExternal] = true;
+            $oldPrice = $this->variantOldPrice($variant, $variantExternal, $stats);
+            if ($oldPrice === null) {
+                $rejected = $this->map->find(Contract::ENTITY_VARIANT, $variantExternal);
+                if ($rejected !== null && (int) ($rejected->local_id ?? 0) > 0) {
+                    $selectedLocalVariantIds[(int) $rejected->local_id] = true; // не обнулять как пропавший
+                }
+                continue;
+            }
 
             $price = (array) ($variant['price'] ?? []);
             $variantCurrency = (string) ($price['currency'] ?? '');
@@ -4667,6 +4689,10 @@ class Applier
             if ($preserveMappedStock && (($mapRow !== null && $mapRow->local_id !== null)
                 || isset($existingByExternal[$variantExternal]))) {
                 unset($fields['stock']);
+            }
+            // Старая цена идёт вместе с ценой: нет цены в записи (удержание, sync_prices=false) = не трогаем.
+            if (array_key_exists('price', $fields)) {
+                $fields = $this->withOldPrice($fields, $oldPrice, $stats);
             }
             if ($mapRow !== null && $mapRow->local_id !== null) {
                 $localVariantId = (int) $mapRow->local_id;
@@ -4854,8 +4880,64 @@ class Applier
         if (($variant['price_action'] ?? null) === Contract::FULL_VARIANT_PRICE_HOLD) {
             $canonical['price_action'] = Contract::FULL_VARIANT_PRICE_HOLD;
         }
+        // variant_old_price: только при наличии ключа в строке, иначе отпечаток прежний (без перезаписи).
+        $oldPrice = VariantOldPrice::hashPart($variant);
+        if ($oldPrice['present']) {
+            $canonical['old_price'] = $oldPrice['value'];
+        }
 
         return hash('sha256', (string) json_encode($canonical));
+    }
+
+    /**
+     * Решение по old_price строки варианта. null = ошибка строки (errors + issue в журнале с кодом),
+     * вариант не применяется. Без ключа манифеста поле до сюда не доходит (preflight, ошибка файла).
+     *
+     * @param array<string, mixed> $variant
+     * @return array{action: string, amount?: string}|null
+     */
+    private function variantOldPrice(array $variant, string $variantExternal, ApplyStats $stats): ?array
+    {
+        if (!$this->variantOldPrice) {
+            if (array_key_exists(Contract::VARIANT_OLD_PRICE_FIELD, $variant)) {
+                throw new ManifestException('product v5 variant old_price без ключа манифеста variant_old_price');
+            }
+
+            return ['action' => VariantOldPrice::ACTION_ABSENT];
+        }
+        $decision = VariantOldPrice::resolve($variant);
+        if ($decision['action'] !== VariantOldPrice::ACTION_INVALID) {
+            return $decision;
+        }
+        $stats->errors++;
+        $this->warning(sprintf(
+            'CoreSync apply: %s: вариант %s не применён (variant_old_price)',
+            (string) $decision['code'],
+            $variantExternal
+        ));
+
+        return null;
+    }
+
+    /**
+     * compare_price рядом с ценой: объект пишет amount (валюта = валюта цены, currency_id уже в записи),
+     * null стирает, ключа нет = колонка не трогается.
+     *
+     * @param array<string, mixed> $fields
+     * @param array{action: string, amount?: string} $oldPrice
+     * @return array<string, mixed>
+     */
+    private function withOldPrice(array $fields, array $oldPrice, ApplyStats $stats): array
+    {
+        if ($oldPrice['action'] === VariantOldPrice::ACTION_SET) {
+            $fields['compare_price'] = (string) $oldPrice['amount'];
+            $stats->oldPriceWritten++;
+        } elseif ($oldPrice['action'] === VariantOldPrice::ACTION_CLEAR) {
+            $fields['compare_price'] = null;
+            $stats->oldPriceCleared++;
+        }
+
+        return $fields;
     }
 
     /**

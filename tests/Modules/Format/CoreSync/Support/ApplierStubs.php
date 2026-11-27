@@ -1015,6 +1015,25 @@ final class FeaturesValuesEntityStub
     private $nextId = 1;
 
     /**
+     * Связи товар-значение, как FeaturesValuesEntity::getProductValuesIds (V5 full читает их до
+     * сверки связей свойств).
+     *
+     * @param array<int, int> $productIds
+     * @return list<object>
+     */
+    public function getProductValuesIds(array $productIds): array
+    {
+        $rows = [];
+        foreach ($this->productValues as $link) {
+            if (in_array((int) $link['product_id'], array_map('intval', $productIds), true)) {
+                $rows[] = (object) ['product_id' => (int) $link['product_id'], 'value_id' => (int) $link['value_id']];
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
      * @param array<string, mixed> $object
      */
     public function add($object)

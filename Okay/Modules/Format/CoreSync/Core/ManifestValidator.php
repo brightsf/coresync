@@ -68,6 +68,11 @@ class ManifestValidator
             throw new ManifestException('filter_seo манифеста должен быть JSON-объектом');
         }
 
+        if (property_exists($native, Contract::MANIFEST_VARIANT_OLD_PRICE_KEY)
+            && !is_object($native->{Contract::MANIFEST_VARIANT_OLD_PRICE_KEY})) {
+            throw new ManifestException('variant_old_price манифеста должен быть JSON-объектом');
+        }
+
         if (property_exists($native, 'feature_lineage')) {
             $lineage = $native->feature_lineage;
             if (!is_object($lineage) || !is_array($lineage->events ?? null)) {
@@ -125,6 +130,8 @@ class ManifestValidator
                 $this->assertRequiredKeys($file, $fileRequired, sprintf('files[%s]', $i));
             }
         }
+
+        $this->assertVariantOldPrice($manifest, $major);
 
         // v1 validation remains deliberately byte-compatible with the established consumer.
         // V2/V3 are closed boundaries; V3 adds the exact product language list checks below.
@@ -263,6 +270,8 @@ class ManifestValidator
         if ($major === 5) {
             // filter_seo 1.0.0: ключ вне vendored-схемы V5, допустимость решает assertFilterSeo().
             $allowedKeys[] = Contract::MANIFEST_FILTER_SEO_KEY;
+            // variant_old_price 1.0.0: ключ вне vendored-схемы V5, допустимость решает assertVariantOldPrice().
+            $allowedKeys[] = Contract::MANIFEST_VARIANT_OLD_PRICE_KEY;
         }
         $this->assertAllowedKeys($manifest, $allowedKeys, 'манифеста');
 
@@ -403,6 +412,27 @@ class ManifestValidator
             if (($names[$name] ?? 0) !== 1) {
                 throw new ManifestException('filter_seo: в пакете нет ровно одного файла ' . $name);
             }
+        }
+    }
+
+    /**
+     * variant_old_price 1.0.0 (контракт b2bCRM docs/contracts/satellite/variant-old-price/v1, раздел 2):
+     * ключ ровно {"version":"1.0.0"} только в V5 full или price_stock. Проверяется для любого мажора,
+     * в том числе V1, где прочие ключи манифеста не закрыты.
+     *
+     * @param array<string, mixed> $manifest
+     */
+    private function assertVariantOldPrice(array $manifest, int $major): void
+    {
+        if (!array_key_exists(Contract::MANIFEST_VARIANT_OLD_PRICE_KEY, $manifest)) {
+            return;
+        }
+        if ($major !== 5 || !in_array($manifest['sync_mode'] ?? null,
+            [Contract::SYNC_MODE_FULL, Contract::SYNC_MODE_PRICE_STOCK], true)) {
+            throw new ManifestException('variant_old_price допустим только в снимке V5 full или price_stock');
+        }
+        if (!Contract::variantOldPriceDeclared($manifest)) {
+            throw new ManifestException('variant_old_price манифеста не соответствует контракту 1.0.0');
         }
     }
 

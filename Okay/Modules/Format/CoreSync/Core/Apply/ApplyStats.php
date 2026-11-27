@@ -10,6 +10,7 @@ use Okay\Modules\Format\CoreSync\Core\Contract;
  * усыновления по содержимому (imagesAdopted/imagesAdoptionNoHash/imagesAdoptionMissed/imagesDownloaded)
  * и сохранённых клиентских позиций (positionsPreserved).
  * price_stock: updated/skipped/stockZeroed/skippedNewProducts/skippedNewVariants/variantsPriceHeld.
+ * variant_old_price (full и price_stock, только при ключе манифеста): old_price_written/old_price_cleared.
  * bind: bound/unmatched/conflicts (+ conflictSamples — сэмпл SKU в error-детали).
  */
 class ApplyStats
@@ -82,6 +83,14 @@ class ApplyStats
     /** @var int документы pending и ready без доехавшего файла: имеющееся по ним не тронуто */
     public $documentsPending = 0;
 
+    // --- старая цена варианта (variant_old_price 1.0.0) ---
+    /** @var bool манифест нёс ключ variant_old_price: счётчики ниже идут в отчёт */
+    public $variantOldPrice = false;
+    /** @var int варианты, которым записана старая цена (compare_price = amount) */
+    public $oldPriceWritten = 0;
+    /** @var int варианты, которым старая цена стёрта (old_price: null) */
+    public $oldPriceCleared = 0;
+
     /**
      * @var array<string, mixed>|null блок filter_seo (контракт filter-seo/v1, apply-report.schema.json);
      *      null — в манифесте не было ключа filter_seo, блок в отчёт не идёт
@@ -135,7 +144,10 @@ class ApplyStats
             'document_files_deferred'   => $this->documentFilesDeferred,
             'document_files_removed'    => $this->documentFilesRemoved,
             'documents_pending'         => $this->documentsPending,
-        ] + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : []);
+        ] + ($this->variantOldPrice ? [
+            'old_price_written' => $this->oldPriceWritten,
+            'old_price_cleared' => $this->oldPriceCleared,
+        ] : []) + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : []);
     }
 
     /**

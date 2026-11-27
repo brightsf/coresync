@@ -121,6 +121,8 @@ class Describer
                 'version' => Contract::PRODUCT_DOCUMENTS_STORE_CAPABILITY_VERSION,
             ],
             'feature_translations' => ['version' => Contract::FEATURE_TRANSLATIONS_CAPABILITY_VERSION],
+            // Старая цена варианта: поле compare_price штатное в OkayCMS, условий нет.
+            Contract::VARIANT_OLD_PRICE_CAPABILITY => ['version' => Contract::VARIANT_OLD_PRICE_VERSION],
         ];
         if ($this->settings->get(VariantInventoryStore::READY)) {
             $capabilities[VariantInventory::CAPABILITY] = ['version' => VariantInventory::VERSION];

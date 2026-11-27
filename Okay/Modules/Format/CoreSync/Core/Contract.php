@@ -60,6 +60,17 @@ class Contract
     const ENTITY_FILTER_LANDING = 'filter_landing';
     const ENTITY_FILTER_META = 'filter_meta';
 
+    /**
+     * Старая цена варианта (variant_old_price 1.0.0, истина в b2bCRM
+     * docs/contracts/satellite/variant-old-price/v1, ADR-0068). Поле витрины ok_variants.compare_price
+     * штатное в OkayCMS 4.2.1 и 4.5.x, поэтому способность заявляется всегда. Ключ манифеста только в
+     * V5 full и price_stock; тогда у строк варианта необязательное поле old_price ({@see VariantOldPrice}).
+     */
+    const VARIANT_OLD_PRICE_CAPABILITY = 'variant_old_price';
+    const VARIANT_OLD_PRICE_VERSION = '1.0.0';
+    const MANIFEST_VARIANT_OLD_PRICE_KEY = 'variant_old_price';
+    const VARIANT_OLD_PRICE_FIELD = 'old_price';
+
     /** Поле настроек модуля: сколько байт документов качать за один обмен (остаток в следующих). */
     const SETTINGS_DOCUMENTS_MAX_BYTES_FIELD = 'documents_max_bytes_per_exchange';
     const DOCUMENTS_MAX_BYTES_DEFAULT = 536870912;
@@ -91,6 +102,18 @@ class Contract
         }
 
         return is_int($value) && $value > 0 ? $value : self::DOCUMENTS_MAX_BYTES_DEFAULT;
+    }
+
+    /**
+     * Ключ манифеста variant_old_price ровно {"version":"1.0.0"}. Любое другое значение = способность
+     * не согласована (форму отвергает ManifestValidator, Applier при этом не пускает поле old_price).
+     *
+     * @param array<string, mixed> $manifest
+     */
+    public static function variantOldPriceDeclared(array $manifest): bool
+    {
+        return array_key_exists(self::MANIFEST_VARIANT_OLD_PRICE_KEY, $manifest)
+            && $manifest[self::MANIFEST_VARIANT_OLD_PRICE_KEY] === ['version' => self::VARIANT_OLD_PRICE_VERSION];
     }
 
     /** V3 adds product translations but deliberately preserves every structural v2 branch. */
