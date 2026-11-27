@@ -85,19 +85,29 @@ class InstallTableGuardTest extends TestCase
      *
      * @param array<int, string> $existing
      * @param array<int, string> $asked    out: имена, по которым спрашивали
+     * @param array<int, string> $ddl      out: DDL, выполненный через execute() (в БД не уходит)
      */
-    private function migrationStub(array $existing, array &$asked): SchemaMigration
+    private function migrationStub(array $existing, array &$asked, array &$ddl = []): SchemaMigration
     {
-        return new class($existing, $asked) extends SchemaMigration {
+        return new class($existing, $asked, $ddl) extends SchemaMigration {
             /** @var array<int, string> */
             private $existing;
             /** @var array<int, string> */
             private $asked;
+            /** @var array<int, string> */
+            private $ddl;
 
-            public function __construct(array $existing, array &$asked)
+            public function __construct(array $existing, array &$asked, array &$ddl)
             {
                 $this->existing = $existing;
                 $this->asked = &$asked;
+                $this->ddl = &$ddl;
+            }
+
+            /** installTables теперь догоняет таблицы документов через execute(): записываем, а не ходим в БД. */
+            public function execute(string $statement): void
+            {
+                $this->ddl[] = $statement;
             }
 
             public function tableExists(string $table): bool
@@ -109,6 +119,26 @@ class InstallTableGuardTest extends TestCase
         };
     }
 
+    /**
+     * Таблицы документов (1.7.0 и 1.9.0) создаются в installTables через execute() без guard по
+     * tableExists: безопасно только потому, что каждый DDL это CREATE TABLE IF NOT EXISTS.
+     *
+     * @param array<int, string> $ddl
+     */
+    private function assertDocumentTablesDdlIsIdempotent(array $ddl): void
+    {
+        $tables = [];
+        foreach ($ddl as $statement) {
+            $this->assertStringStartsWith('CREATE TABLE IF NOT EXISTS `', $statement);
+            $tables[] = substr($statement, strlen('CREATE TABLE IF NOT EXISTS `'), strpos($statement, '`', 28) - 28);
+        }
+        $this->assertSame(
+            [Init::DOCUMENTS_TABLE, Init::DOCUMENT_FILES_TABLE, Init::PRODUCT_DOCUMENTS_TABLE],
+            $tables,
+            'install создаёт ровно три таблицы документов, каждую идемпотентно'
+        );
+    }
+
     /** B1. Все шесть таблиц на месте (повторная установка) → ни одного CREATE TABLE. */
     public function testRepeatedInstallCreatesNothingWhenAllTablesExist(): void
     {
@@ -116,9 +146,11 @@ class InstallTableGuardTest extends TestCase
         $asked = [];
         $init = $this->recordingInit($migrated);
 
-        $init->installTablesForTest($this->migrationStub(array_keys(self::FRESH_INSTALL_TABLES), $asked));
+        $ddl = [];
+        $init->installTablesForTest($this->migrationStub(array_keys(self::FRESH_INSTALL_TABLES), $asked, $ddl));
 
         $this->assertSame([], $migrated, 'существующие таблицы не пересоздаются');
+        $this->assertDocumentTablesDdlIsIdempotent($ddl);
         $this->assertSame(
             array_keys(self::FRESH_INSTALL_TABLES),
             $asked,
@@ -133,7 +165,9 @@ class InstallTableGuardTest extends TestCase
         $asked = [];
         $init = $this->recordingInit($migrated);
 
-        $init->installTablesForTest($this->migrationStub([], $asked));
+        $ddl = [];
+        $init->installTablesForTest($this->migrationStub([], $asked, $ddl));
+        $this->assertDocumentTablesDdlIsIdempotent($ddl);
 
         $expected = [];
         foreach (self::FRESH_INSTALL_TABLES as $table => $fields) {
@@ -150,7 +184,9 @@ class InstallTableGuardTest extends TestCase
         $asked = [];
         $init = $this->recordingInit($migrated);
 
-        $init->installTablesForTest($this->migrationStub([Init::MAP_TABLE, Init::IMAGES_TABLE], $asked));
+        $ddl = [];
+        $init->installTablesForTest($this->migrationStub([Init::MAP_TABLE, Init::IMAGES_TABLE], $asked, $ddl));
+        $this->assertDocumentTablesDdlIsIdempotent($ddl);
 
         $this->assertSame([
             Init::JOBS_TABLE,

@@ -1033,6 +1033,35 @@ class LegacyGalleryAdopterTest extends TestCase
     }
 
     /**
+     * Okay\Core\Database с транзакционным контрактом (beginTransaction/commit/rollBack/inTransaction).
+     * Контракт даёт патч ядра (D-OKAY-DB-NO-TX), его нет в стоковом OkayCMS 4.2.1/4.5.2, поэтому
+     * недостающие методы добавляются в мок (addMethods), существующие мокаются штатно.
+     */
+    private function transactionalDatabaseMock(): Database
+    {
+        $contract = ['beginTransaction', 'commit', 'rollBack', 'inTransaction'];
+        $missing = array_values(array_filter($contract, static function (string $method): bool {
+            return !method_exists(Database::class, $method);
+        }));
+        // addMethods() сужает список мокаемых методов до добавленных, поэтому настоящие публичные
+        // методы перечисляем явно (вместе с __destruct, он ходит в null-pdo): как у createMock().
+        $existing = [];
+        foreach ((new \ReflectionClass(Database::class))->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+            if (!$method->isStatic() && !$method->isFinal() && ($method->getName() === '__destruct' || strpos($method->getName(), '__') !== 0)) {
+                $existing[] = $method->getName();
+            }
+        }
+        $builder = $this->getMockBuilder(Database::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods($existing);
+        if ($missing !== []) {
+            $builder->addMethods($missing);
+        }
+
+        return $builder->getMock();
+    }
+
+    /**
      * @param object|array<int,object>|null $existing
      * @return array{0:LegacyGalleryAdopter,1:Database,2:CoreSyncImagesEntity,3:CoreSyncMapEntity}
      */
@@ -1044,7 +1073,7 @@ class LegacyGalleryAdopterTest extends TestCase
         bool $extraGallery = false
     ): array
     {
-        $database = $this->createMock(Database::class);
+        $database = $this->transactionalDatabaseMock();
         $durable = $this->createMock(CoreSyncImagesEntity::class);
         $durable->expects(self::any())->method('noLimit')->willReturnSelf();
         $durable->expects(self::any())->method('find')->willReturn(

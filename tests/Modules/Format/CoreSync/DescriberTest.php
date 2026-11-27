@@ -278,13 +278,13 @@ class DescriberTest extends TestCase
     }
 
     /** Snapshot negotiation is additive: describe ceremony itself remains on v1. */
-    public function testCapabilitiesAdvertiseV3WithSortedLocalLanguageCodesWhileCeremonyStaysV1(): void
+    public function testCapabilitiesAdvertiseV1ToV5WithSortedLocalLanguageCodesWhileCeremonyStaysV1(): void
     {
         $out = $this->describer()->describe();
 
         $this->assertSame('1.0.0', $out['schema_version']);
         $this->assertSame(
-            ['1.0.0', '2.0.0', '3.0.0'],
+            ['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0'],
             $out['capabilities']['snapshot_schema_versions']
         );
         $this->assertSame(['ru', 'uk'], $out['capabilities']['product_content_languages']);

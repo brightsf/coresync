@@ -6,7 +6,7 @@ use PHPUnit\Framework\TestCase;
 
 class Php74SuiteRunnerContractTest extends TestCase
 {
-    public function testRunnerSelectsTheRequestedCompatibilityRuntimeAndPropagatesSafeRunExit(): void
+    public function testRunnerSelectsTheRequestedCompatibilityRuntimeAndPropagatesOptionalWrapperExit(): void
     {
         $suiteDir = $this->suiteDirectoryOrSkip();
         $probeRoot = sys_get_temp_dir() . '/coresync-php74-runner-probe-' . getmypid();
@@ -120,7 +120,7 @@ class Php74SuiteRunnerContractTest extends TestCase
         }
     }
 
-    public function testRunnerNeverFallsBackToBareDockerAfterSafeRunExitSix(): void
+    public function testRunnerNeverFallsBackToBareDockerAfterWrapperExitSix(): void
     {
         $suiteDir = $this->suiteDirectoryOrSkip();
         $probeRoot = sys_get_temp_dir() . '/coresync-php74-runner-no-bare-' . getmypid();
@@ -162,6 +162,60 @@ class Php74SuiteRunnerContractTest extends TestCase
             @unlink($bareCapture);
             @unlink($binRoot . '/docker');
             @unlink($safeRun);
+            @unlink($contractsRoot . '/satellite-product-i18n-v3.json');
+            @unlink($okayRoot . '/vendor/composer/autoload_classmap.php');
+            @rmdir($binRoot);
+            @rmdir($contractsRoot);
+            @rmdir($okayRoot . '/vendor/composer');
+            @rmdir($okayRoot . '/vendor');
+            @rmdir($okayRoot . '/Okay');
+            @rmdir($okayRoot);
+            @rmdir($probeRoot);
+        }
+    }
+
+    public function testRunnerCallsDockerDirectlyWhenNoWrapperIsConfigured(): void
+    {
+        $suiteDir = $this->suiteDirectoryOrSkip();
+        $probeRoot = sys_get_temp_dir() . '/coresync-php74-runner-direct-' . getmypid();
+        $okayRoot = $probeRoot . '/okay';
+        $contractsRoot = $probeRoot . '/contracts';
+        $binRoot = $probeRoot . '/bin';
+        $capture = $probeRoot . '/docker-args.txt';
+
+        mkdir($okayRoot . '/vendor/composer', 0777, true);
+        mkdir($okayRoot . '/Okay', 0777, true);
+        mkdir($contractsRoot, 0777, true);
+        mkdir($binRoot, 0777, true);
+        file_put_contents($okayRoot . '/vendor/composer/autoload_classmap.php', "<?php return [];\n");
+        file_put_contents($contractsRoot . '/satellite-product-i18n-v3.json', "{}\n");
+        file_put_contents(
+            $binRoot . '/docker',
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"\$@\" > \"\$CORESYNC_RUNNER_CAPTURE\"\nexit 17\n"
+        );
+        chmod($binRoot . '/docker', 0777);
+
+        try {
+            $command = sprintf(
+                'env -u CORESYNC_SAFE_RUN PATH=%s CORESYNC_OKAY_ROOT=%s CORESYNC_CONTRACTS_ROOT=%s CORESYNC_RUNNER_CAPTURE=%s bash %s --runtime=8.0 2>&1',
+                escapeshellarg($binRoot . ':' . getenv('PATH')),
+                escapeshellarg($okayRoot),
+                escapeshellarg($contractsRoot),
+                escapeshellarg($capture),
+                escapeshellarg($suiteDir . '/run.sh')
+            );
+            $output = [];
+            exec($command, $output, $status);
+
+            $this->assertSame(17, $status, implode("\n", $output));
+            $arguments = file($capture, FILE_IGNORE_NEW_LINES);
+            $this->assertIsArray($arguments);
+            $this->assertSame(['run', '--rm'], array_slice($arguments, 0, 2));
+            $this->assertContains('coresatellites-web:latest', $arguments);
+            $this->assertContains('CORESYNC_SKIP_LIST=tools/php74-suite/skip-list.txt', $arguments);
+        } finally {
+            @unlink($capture);
+            @unlink($binRoot . '/docker');
             @unlink($contractsRoot . '/satellite-product-i18n-v3.json');
             @unlink($okayRoot . '/vendor/composer/autoload_classmap.php');
             @rmdir($binRoot);

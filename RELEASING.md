@@ -43,10 +43,35 @@ tools/php74-suite/run.sh --runtime=7.4-cli  # vanilla php:7.4-cli
 tools/php74-suite/run.sh --runtime=8.0      # coresatellites-web parity
 ```
 
-Vanilla CLI-образ не содержит `ext-gd`, поэтому его единственный допустимый
-skip записан с причиной в `tools/php74-suite/skip-list.php74-cli.txt`. Он не
-заменяет основной storefront-гейт: основной 7.4 и parity 8.0 используют пустой
+Vanilla CLI-образ не содержит `ext-gd`, поэтому его дополнительный skip
+записан с причиной в `tools/php74-suite/skip-list.php74-cli.txt`. Он не
+заменяет основной storefront-гейт: основной 7.4 и parity 8.0 используют один
 `skip-list.txt` и обязаны исполнить одинаковый набор классов.
+
+### Хост сьюта, образы, skip-лист
+
+- Основной хост гейта: OkayCMS 4.5.2 (`azs-evrokub.ru`, read-only, с
+  `vendor/phpunit`): `CORESYNC_OKAY_ROOT=/Volumes/ex/repo/artaz/azs-evrokub.ru`.
+  Контракт обязателен: `CORESYNC_CONTRACTS_ROOT=<b2bCRM>/backend/tests/contracts`.
+- Второй прогон на OkayCMS 4.2.1 (`/Volumes/ex/repo/artaz/artaz.ru`, прод-версия
+  artaz.ru) даёт тот же результат с тем же skip-листом: в каноне нет веток под
+  версию ядра, тесты 4.5.x-only отсутствуют, отдельный 4.2.1-лист не нужен.
+  Прогон на 4.2.1 перед релизом обязателен, потому что CoreSync работает на нём в проде.
+- Образы: 7.4 = `artazru-web:latest` (локальная сборка витрины artaz.ru), 8.0 =
+  `cslock-php80-parity:local` (локальный parity-образ, передаётся через
+  `CORESYNC_PHP80_IMAGE`; дефолт `coresatellites-web:latest` на машинах, где он есть).
+  Оба образа локальные, в реестре их нет; происхождение `cslock-php80-parity:local`
+  в каноне не зафиксировано (его собрал p24), перенос на другую машину требует пересборки.
+- `run.sh` вызывает docker напрямую. Тяжёлый прогон оборачивает вызывающий, например
+  `bash docs/stages/exec/heavy-run.sh planner-N env CORESYNC_OKAY_ROOT=... bash tools/php74-suite/run.sh`.
+  `CORESYNC_SAFE_RUN` остаётся необязательным: если задан, он должен читаться, а его
+  exit-код передаётся без изменений.
+- Skip-лист (оба 7.4 и 8.0, по одному классу с причиной):
+  `DatabaseTransactionDelegationTest` проверяет патч `Okay\Core\Database`
+  (D-OKAY-DB-NO-TX), которого нет в стоковом 4.2.1 и 4.5.2; модуль везде страхуется
+  `method_exists`. `ProductImagesHostThemesNullGuardTest` проверяет темы хоста, а не
+  модуль; в темах 4.2.1/4.5.x `count(null)` не защищён.
+- Ожидание на 2026-11-27: 986 тестов, 92 класса выполнено, 2 пропущено, `unexpected_skips=0`.
 
 Раннер использует штатный PHPUnit/vendor Okay-проекта, но отдельный bootstrap:
 общий `vendor/composer/platform_check.php` требует PHP >=8 из-за пакетов, не
@@ -58,12 +83,12 @@ PHP-8-only vendor/module путь всё равно падает под целе
 
 ```bash
 CORESYNC_OKAY_ROOT=/path/to/okay \
-CORESYNC_SAFE_RUN=/path/to/b2bCRM/scripts/safe-run.sh \
+CORESYNC_CONTRACTS_ROOT=/path/to/contracts \
 tools/php74-suite/run.sh
 ```
 
-Все suite-запуски идут блокирующе через `safe-run --class targeted --oneoff`.
-Если sandbox сначала предъявил `safe-run` EXIT=6 из-за запрещённого `ps`,
+Все suite-запуски идут блокирующе. Если задан необязательный `CORESYNC_SAFE_RUN`
+(`safe-run --class targeted --oneoff`) и он вернул EXIT=6 из-за запрещённого `ps`,
 разовый fallback разрешается только явно и оставляет audit-строку:
 
 ```bash
