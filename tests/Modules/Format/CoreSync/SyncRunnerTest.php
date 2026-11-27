@@ -353,7 +353,7 @@ class SyncRunnerTest extends TestCase
     public function testFailClosedOnUnsupportedMajorReportsFailedAndDownloadsNothing(): void
     {
         $http = $this->createMock(SnapshotHttpClient::class);
-        $http->method('fetchManifest')->willReturn($this->manifestJson(5, '4.0.0'));
+        $http->method('fetchManifest')->willReturn($this->manifestJson(5, '6.0.0'));
 
         $downloader = $this->createMock(SnapshotDownloader::class);
         $downloader->expects($this->never())->method('download');

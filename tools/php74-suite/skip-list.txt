@@ -2,5 +2,8 @@
 # Example:
 # tests/Modules/Format/CoreSync/ExampleTest.php	Requires an unavailable Okay core service.
 #
-# The list is intentionally empty: the compatibility bootstrap executes every
-# canonical CoreSync test class on both supported runtimes.
+# Every canonical CoreSync test class runs on both supported runtimes except the
+# classes below. They assert host properties (core patch, host themes) that the
+# stock OkayCMS host of the gate does not have; each reason is the evidence.
+tests/Modules/Format/CoreSync/DatabaseTransactionDelegationTest.php	Tests the additive transaction methods of Okay\Core\Database (core patch D-OKAY-DB-NO-TX), not module code. Stock OkayCMS 4.2.1 and 4.5.2 do not have them; the module guards every use with method_exists().
+tests/Modules/Format/CoreSync/ProductImagesHostThemesNullGuardTest.php	Checks the host storefront themes (design/*/html/product.tpl), which the module does not ship. Stock and client themes of OkayCMS 4.2.1/4.5.x leave $product->images|count unguarded; runs only on a host with the null-guarded themes.

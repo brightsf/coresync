@@ -5,7 +5,10 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 okay_root="${CORESYNC_OKAY_ROOT:-/Users/formatiai/Projects/coreSatellites}"
-safe_run="${CORESYNC_SAFE_RUN:-/Users/formatiai/b2bCRM/scripts/safe-run.sh}"
+# Optional wrapper. By default docker runs directly; the heavy run is expected
+# to be wrapped by the caller (for example heavy-run.sh). When CORESYNC_SAFE_RUN
+# is set it must be readable and its exit code is propagated unchanged.
+safe_run="${CORESYNC_SAFE_RUN:-}"
 contracts_root="${CORESYNC_CONTRACTS_ROOT:-}"
 contract_name="satellite-product-i18n-v3.json"
 runtime="7.4"
@@ -20,7 +23,7 @@ case "${1:-}" in
     ;;
 esac
 
-if [ ! -r "$safe_run" ]; then
+if [ -n "$safe_run" ] && [ ! -r "$safe_run" ]; then
   echo "php74-suite: safe-run wrapper is unavailable at $safe_run" >&2
   exit 2
 fi
@@ -66,4 +69,7 @@ container_args=(
   bash tools/php74-suite/run-inside.sh
 )
 
-exec bash "$safe_run" --class targeted --oneoff -- "${container_args[@]}"
+if [ -n "$safe_run" ]; then
+  exec bash "$safe_run" --class targeted --oneoff -- "${container_args[@]}"
+fi
+exec "${container_args[@]}"

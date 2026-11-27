@@ -1,2 +1,4 @@
 # One relative test-class path per line, then a TAB, then a non-empty reason.
 tests/Modules/Format/CoreSync/CategoryImageDownloaderTest.php	Vanilla php:7.4-cli lacks ext-gd; the exact storefront 7.4 gate executes this class.
+tests/Modules/Format/CoreSync/DatabaseTransactionDelegationTest.php	Tests the additive transaction methods of Okay\Core\Database (core patch D-OKAY-DB-NO-TX), not module code. Stock OkayCMS 4.2.1 and 4.5.2 do not have them; the module guards every use with method_exists().
+tests/Modules/Format/CoreSync/ProductImagesHostThemesNullGuardTest.php	Checks the host storefront themes (design/*/html/product.tpl), which the module does not ship. Stock and client themes of OkayCMS 4.2.1/4.5.x leave $product->images|count unguarded; runs only on a host with the null-guarded themes.

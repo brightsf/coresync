@@ -51,10 +51,10 @@ class ManifestValidatorTest extends TestCase
     {
         $json = (string) file_get_contents($this->goldenManifestPath());
         $manifest = $this->validator()->parse($json);
-        $manifest['schema_version'] = '4.0.0';
+        $manifest['schema_version'] = '6.0.0';
 
         $this->expectException(UnsupportedSchemaVersionException::class);
-        $this->expectExceptionMessageMatches('/unsupported schema_version 4\.0\.0/');
+        $this->expectExceptionMessageMatches('/unsupported schema_version 6\.0\.0/');
 
         $this->validator()->validate($manifest);
     }
