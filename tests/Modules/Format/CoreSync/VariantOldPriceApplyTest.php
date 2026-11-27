@@ -12,14 +12,15 @@ use Tests\Modules\Format\CoreSync\Support\BuildsApplierEnv;
 require_once __DIR__ . '/Support/BuildsApplierEnv.php';
 
 /**
- * variant_old_price 1.0.0 через настоящий Applier на golden контракта (b2bCRM e29144ad,
+ * variant_old_price 1.0.0 через настоящий Applier на golden контракта (b2bCRM 3269006d,
  * fixtures/golden-variant-old-price). Товар '1' (сайт 510) и варианты '1'..'4' (сайт 511..514) уже
  * связаны, у всех вариантов заранее заведена старая цена 999.00.
  *
  * KILL-ПРОБЫ: (а) писать compare_price при отсутствии ключа -> красные testHoldAndAbsentKeyKeepOldPrice*,
  * testPackageWithoutKeyKeepsOldPrice; (б) отпечаток включает старую цену всегда -> красный
  * testHashWithoutKeyEqualsMainFormula; (в) без проверки валюты -> красный
- * testCurrencyMismatchIsRowErrorNeighboursApplied.
+ * testCurrencyMismatchIsRowErrorNeighboursApplied; (г) не отмечать отвергнутый вариант в
+ * $selectedLocalVariantIds reconcileVariants -> красный testRejectedVariantWithForeignSiteExternalIdIsNotZeroedInFull.
  */
 class VariantOldPriceApplyTest extends TestCase
 {
@@ -167,6 +168,29 @@ class VariantOldPriceApplyTest extends TestCase
         $this->assertNull($env->var->rows[512]['compare_price'], 'соседний вариант применён');
         $this->assertSame('2000.00', $env->var->rows[512]['price']);
         $this->assertNull($env->var->rows[514]['compare_price']);
+    }
+
+    /**
+     * V5 full: вариант, отвергнутый по old_price, не обнуляется как пропавший и тогда, когда у варианта
+     * на сайте другой external_id (связь только через карту, сверка пропавших идёт по external_id витрины).
+     */
+    public function testRejectedVariantWithForeignSiteExternalIdIsNotZeroedInFull(): void
+    {
+        $env = $this->linkedEnv();
+        $env->var->rows[511]['external_id'] = 'legacy-511';
+        $this->stageGolden('full', static function (array &$row): void {
+            $row['data']['variants'][0]['old_price']['currency'] = 'USD';
+        });
+
+        [$status, $stats] = $this->runApply($env, $this->goldenManifest('full'));
+
+        $this->assertSame(Contract::STATUS_FAILED, $status);
+        $this->assertSame(1, $stats->errors);
+        $this->assertSame(0, $stats->deactivated, 'отвергнутый вариант не считается пропавшим');
+        $this->assertSame([], $this->updatesFor($env, 511), 'ни записи, ни обнуления');
+        $this->assertSame(9, $env->var->rows[511]['stock']);
+        $this->assertSame(self::SEEDED_OLD, $env->var->rows[511]['compare_price']);
+        $this->assertNull($env->var->rows[512]['compare_price'], 'соседний вариант применён');
     }
 
     /** @dataProvider modes */

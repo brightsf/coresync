@@ -15,7 +15,7 @@ use Okay\Modules\Format\CoreSync\Core\VariantOldPrice;
 use PHPUnit\Framework\TestCase;
 
 /**
- * variant_old_price 1.0.0 на границе (golden b2bCRM e29144ad, fixtures/golden-variant-old-price):
+ * variant_old_price 1.0.0 на границе (golden b2bCRM 3269006d, fixtures/golden-variant-old-price):
  * заявление способности, допуск ключа манифеста, поле old_price строки варианта V5.
  *
  * KILL-ПРОБА (в): пропустить сравнение валюты old_price с price в VariantOldPrice::resolve ->
@@ -45,19 +45,15 @@ class VariantOldPriceContractTest extends TestCase
         }
     }
 
-    /**
-     * Находка по golden e29144ad: price_stock/manifest.json несёт absent_policy "hold", которого нет
-     * в enum схемы V5 ни у модуля, ни у ядра (docs/contracts/satellite/v5, ChannelSatellite::ABSENT_POLICIES
-     * = out_of_stock|hide; "hold" только у V6). Модуль остаётся fail-closed и такой манифест отвергает;
-     * ключ variant_old_price к этому отказу отношения не имеет.
-     */
-    public function testGoldenPriceStockAbsentPolicyHoldIsNotV5(): void
+    /** Golden price_stock целиком (absent_policy out_of_stock с 3269006d) проходит ManifestValidator как есть. */
+    public function testGoldenPriceStockManifestValidatesAsIs(): void
     {
-        $manifest = json_decode((string) file_get_contents(
-            __DIR__ . '/fixtures/golden-variant-old-price/price_stock/manifest.json'
-        ), true);
-        $this->assertSame('hold', $manifest['absent_policy']);
-        $this->assertManifestRejected($manifest, 'mode/policy');
+        $raw = (string) file_get_contents(__DIR__ . '/fixtures/golden-variant-old-price/price_stock/manifest.json');
+        $manifest = $this->validator()->parse($raw);
+
+        $this->assertSame(json_decode($raw, true), $this->validator()->validate($manifest));
+        $this->assertSame(Contract::SYNC_MODE_PRICE_STOCK, $manifest['sync_mode']);
+        $this->assertTrue(Contract::variantOldPriceDeclared($manifest));
     }
 
     public function testManifestWithoutKeyValidatesAsBefore(): void
@@ -251,20 +247,10 @@ class VariantOldPriceContractTest extends TestCase
         }
     }
 
-    /**
-     * Golden-манифест; у price_stock absent_policy "hold" заменён на допустимый в V5 "out_of_stock"
-     * (см. testGoldenPriceStockAbsentPolicyHoldIsNotV5).
-     *
-     * @return array<string, mixed>
-     */
+    /** @return array<string, mixed> */
     private function goldenManifest(string $mode): array
     {
-        $manifest = json_decode((string) file_get_contents(__DIR__ . '/fixtures/golden-variant-old-price/' . $mode . '/manifest.json'), true);
-        if ($manifest['absent_policy'] === 'hold') {
-            $manifest['absent_policy'] = 'out_of_stock';
-        }
-
-        return $manifest;
+        return json_decode((string) file_get_contents(__DIR__ . '/fixtures/golden-variant-old-price/' . $mode . '/manifest.json'), true);
     }
 
     /** @return array{0: array<string, mixed>, 1: string} */
