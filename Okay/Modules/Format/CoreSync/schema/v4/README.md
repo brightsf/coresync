@@ -73,3 +73,29 @@ golden). Копия golden для тестов модуля: `tests/Modules/Form
   меняет статус прогона.
 - Интеграционный тест на настоящем ExchangeApi и MySQL: `tools/filter-seo-integration/run.sh`
   (основной `tools/php74-suite` его не исполняет: нужна база).
+
+### Старая цена варианта: `variant_old_price` 1.0.0
+
+Истина контракта: b2bCRM `docs/contracts/satellite/variant-old-price/v1/` (README, три схемы, golden
+`full` и `price_stock`), решение ADR-0068. Копия golden для тестов модуля:
+`tests/Modules/Format/CoreSync/fixtures/golden-variant-old-price/`.
+
+- Describe заявляет `variant_old_price: {"version":"1.0.0"}` всегда: поле `ok_variants.compare_price`
+  штатное в OkayCMS 4.2.1 и 4.5.x, отдельный модуль не нужен.
+- Манифест: ключ `variant_old_price` ровно `{"version":"1.0.0"}` допустим только в V5 `full` или
+  `price_stock`. Другое значение или ключ в V1-V4 = манифест отвергается (V6 модуль не принимает).
+- Строка варианта V5: необязательное поле `old_price`, `null` или объект `{"amount","currency"}` по
+  `old-price.schema.json`. Поле вырезается до проверки строгой vendored-схемой V5. `old_price` в пакете
+  без ключа манифеста = ошибка файла (снимок не применяется). Неверная форма или `currency` не равна
+  `price.currency` этой строки = ошибка строки: вариант не применяется и не обнуляется как пропавший,
+  `stats.errors` растёт, в журнале предупреждение с кодом `old_price_invalid` или
+  `old_price_currency_mismatch`, соседние варианты применяются. В strict V5 full, как и для прочих
+  ошибок строк, файл товаров при этом не получает контрольную точку и прогон завершается `failed`.
+- Применение (`priceStockProductLine` и `reconcileVariants`): объект пишет `compare_price = amount`
+  рядом с ценой (валюта та же, `currency_id` пишется с ценой), `null` пишет `compare_price = NULL`,
+  ключа нет = колонка не трогается. Старая цена идёт только вместе с ценой: удержание цены
+  (`price_action: hold`, ключа там нет по контракту, пришедший игнорируется) и `sync_prices = false`
+  её не трогают. Новые товары и варианты в `price_stock` по-прежнему не создаются.
+- Отпечаток варианта включает `old_price` только при наличии ключа в строке: снимок без поля даёт
+  прежний хэш, первый снимок с полем один раз переписывает варианты.
+- Отчёт: при ключе манифеста в `stats` добавляются `old_price_written` и `old_price_cleared`.
