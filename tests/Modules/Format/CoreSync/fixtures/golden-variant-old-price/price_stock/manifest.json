@@ -6,7 +6,7 @@
     "language": "ru",
     "currency": "UAH",
     "sync_mode": "price_stock",
-    "absent_policy": "hold",
+    "absent_policy": "out_of_stock",
     "counts": {
         "categories": 1,
         "brands": 1,
