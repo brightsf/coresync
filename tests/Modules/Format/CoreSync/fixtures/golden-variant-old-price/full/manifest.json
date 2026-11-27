@@ -1,0 +1,56 @@
+{
+    "schema_version": "5.0.0",
+    "snapshot_version": 1,
+    "channel_code": "site-a",
+    "generated_at": "2026-11-27T12:00:00Z",
+    "language": "ru",
+    "currency": "UAH",
+    "sync_mode": "full",
+    "absent_policy": "out_of_stock",
+    "counts": {
+        "categories": 1,
+        "brands": 1,
+        "features": 0,
+        "products": 1,
+        "variants": 4,
+        "redirects": 0
+    },
+    "files": [
+        {
+            "name": "categories.ndjson.gz",
+            "sha256": "8e72180fe7057524a68c4f0794a0fb13a8dc82fe8a0d992b33394faff8b94022",
+            "bytes": 179,
+            "rows": 1
+        },
+        {
+            "name": "brands.ndjson.gz",
+            "sha256": "8cf5ebd65146b41c8577b4d3be14fdecabd42fb6cfeafe2a139a6293215fc524",
+            "bytes": 148,
+            "rows": 1
+        },
+        {
+            "name": "features.ndjson.gz",
+            "sha256": "59869db34853933b239f1e2219cf7d431da006aa919635478511fabbfc8849d2",
+            "bytes": 20,
+            "rows": 0
+        },
+        {
+            "name": "products-0001.ndjson.gz",
+            "sha256": "de2ceae1e8bdc5bb4f4febc333153962323c83518ec7eeebf7872716d062fb0b",
+            "bytes": 535,
+            "rows": 1
+        },
+        {
+            "name": "redirects.ndjson.gz",
+            "sha256": "59869db34853933b239f1e2219cf7d431da006aa919635478511fabbfc8849d2",
+            "bytes": 20,
+            "rows": 0
+        }
+    ],
+    "product_content_languages": [
+        "ru"
+    ],
+    "variant_old_price": {
+        "version": "1.0.0"
+    }
+}
