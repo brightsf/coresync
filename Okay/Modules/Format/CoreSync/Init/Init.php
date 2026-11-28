@@ -515,6 +515,7 @@ class Init extends AbstractInit
         $this->installSchemaMigration()->execute(
             'CREATE TABLE IF NOT EXISTS ' . VariantIdentifiersStore::TABLE . ' ('
             . 'variant_id INT UNSIGNED NOT NULL, variant_sku VARCHAR(255) NOT NULL, variant_code VARCHAR(255) NULL, '
+            . 'legacy_applied_hash CHAR(64) NULL, legacy_projection_hash CHAR(64) NULL, '
             . 'PRIMARY KEY (variant_id), KEY sku_lookup (variant_sku(191)), KEY code_lookup (variant_code(191))'
             . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
         );

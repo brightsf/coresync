@@ -59,6 +59,30 @@ class VariantIdentifiersStore
         }
     }
 
+    public function rememberLegacyPriceStock(int $variantId, string $appliedHash, string $projectionHash): void
+    {
+        if ($this->matchesLegacyPriceStock($variantId, $appliedHash, $projectionHash)) {
+            return;
+        }
+        $this->query('UPDATE ' . self::TABLE
+            . ' SET legacy_applied_hash = :applied, legacy_projection_hash = :projection WHERE variant_id = :id',
+            ['id' => $variantId, 'applied' => $appliedHash, 'projection' => $projectionHash]
+        );
+        if (!$this->matchesLegacyPriceStock($variantId, $appliedHash, $projectionHash)) {
+            throw new CoreSyncException('Legacy price_stock projection readback mismatch');
+        }
+    }
+
+    public function matchesLegacyPriceStock(int $variantId, string $appliedHash, string $projectionHash): bool
+    {
+        $this->query('SELECT variant_id FROM ' . self::TABLE
+            . ' WHERE variant_id = :id AND legacy_applied_hash = :applied AND legacy_projection_hash = :projection',
+            ['id' => $variantId, 'applied' => $appliedHash, 'projection' => $projectionHash]
+        );
+
+        return !empty($this->db->results());
+    }
+
     /** @return array<int, array{variant_sku:string,variant_code:?string}> */
     public function forVariants(array $variantIds): array
     {

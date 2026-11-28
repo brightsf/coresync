@@ -3070,7 +3070,10 @@ class Applier
             ]));
             $applied = (string) $variantRow->applied_hash;
             if ($applied === $hash || ($identifiers !== null && $syncPrices
-                && $applied === $this->variantHash(['sku' => (string) $target->sku] + $variant))) {
+                && ($applied === $this->variantHash(['sku' => (string) $target->sku] + $variant)
+                    || ($this->variantIdentifiersStore !== null && $this->variantIdentifiersStore->matchesLegacyPriceStock(
+                        (int) $variantRow->local_id, $applied, $hash
+                    ))))) {
                 $stats->skipped++; // An existing legacy hash still confirms the same money/stock projection.
 
                 continue;
@@ -4723,6 +4726,7 @@ class Applier
             if (array_key_exists('price', $fields)) {
                 $fields = $this->withOldPrice($fields, $oldPrice, $stats);
             }
+            $identifiersReconciled = false;
             $existingId = (int) ($mapRow->local_id ?? $existingByExternal[$variantExternal]->id ?? 0);
             if ($existingId > 0) {
                 $localVariantId = $existingId;
@@ -4733,6 +4737,16 @@ class Applier
                 if ($identifiers !== null) {
                     $target = $this->identifierVariantTarget($localVariantId, $productId);
                     $fields = $this->map->changedVariantFields($target, $fields);
+                    $applied = (string) ($mapRow->applied_hash ?? '');
+                    if (isset($fields['sku']) && $applied === $this->variantHash(['sku' => (string) $target->sku] + $variant)
+                        && $this->mediaPreview === null) {
+                        // Preserve the verified legacy projection before changing its SKU salt.
+                        $this->reconcileVariantIdentifiers($localVariantId, $identifiers);
+                        $this->variantIdentifiersStore->rememberLegacyPriceStock(
+                            $localVariantId, $applied, $this->variantHash($variant, false)
+                        );
+                        $identifiersReconciled = true;
+                    }
                 }
                 if ($fields !== []) {
                     if ($this->schemaMajor >= 3 || $identifiers !== null) {
@@ -4759,7 +4773,9 @@ class Applier
             }
             $hash = $this->variantHash($variant, $identifiers === null);
             if ($identifiers !== null) {
-                $this->reconcileVariantIdentifiers($localVariantId, $identifiers);
+                if (!$identifiersReconciled) {
+                    $this->reconcileVariantIdentifiers($localVariantId, $identifiers);
+                }
                 $moneyFields = array_intersect_key($fields, array_flip(['price', 'currency_id', 'compare_price', 'stock']));
                 if ($existingId > 0 && $mapRow !== null && $moneyFields === []) {
                     $hash = $mapRow->applied_hash;
