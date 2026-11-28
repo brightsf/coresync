@@ -10,6 +10,8 @@ use Okay\Core\OkayContainer\Reference\ServiceReference as SR;
 use Okay\Core\Settings;
 use Okay\Modules\Format\CoreSync\Core\Apply\Applier;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
+use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
+use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLinkAdoptionTransaction;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLifecycleLock;
 use Okay\Modules\Format\CoreSync\Core\Apply\CurlImageDownloader;
@@ -258,6 +260,14 @@ return [
         'class' => VariantInventoryStore::class,
         'arguments' => [new SR(Database::class), new SR(QueryFactory::class)],
     ],
+    VariantIdentifiersStore::class => [
+        'class' => VariantIdentifiersStore::class,
+        'arguments' => [new SR(Database::class), new SR(QueryFactory::class)],
+    ],
+    VariantIdentifiersProductExtender::class => [
+        'class' => VariantIdentifiersProductExtender::class,
+        'arguments' => [new SR(VariantIdentifiersStore::class)],
+    ],
     Applier::class => [
         'class' => Applier::class,
         'arguments' => [
@@ -282,6 +292,7 @@ return [
             new SR(VariantInventoryStore::class),
             new SR(ProductDocumentStore::class),
             new SR(FilterSeoApplier::class),
+            new SR(VariantIdentifiersStore::class),
         ],
     ],
     ArtifactDownloader::class => [

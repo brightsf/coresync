@@ -100,3 +100,13 @@ golden). Копия golden для тестов модуля: `tests/Modules/Form
 - Отпечаток варианта включает `old_price` только при наличии ключа в строке: снимок без поля даёт
   прежний хэш, первый снимок с полем один раз переписывает варианты.
 - Отчёт: при ключе манифеста в `stats` добавляются `old_price_written` и `old_price_cleared`.
+
+### Optional variant identifiers
+
+Describe advertises variant_identifiers version 1.0.0 after the module storage has
+been installed. A producer may send variant_sku and variant_code as a pair on
+variant rows. variant_sku is non-empty text and variant_code is non-empty text or
+null. Old input without the pair leaves stored identifiers intact. The extension
+does not alter the pinned base JSON schemas or the external_id identity. FULL
+applies the selected site SKU to the mapped variant. price_stock keeps the site
+SKU and processes the two source identifiers separately from money and stock.

@@ -343,6 +343,18 @@ class MapGateway
         }
     }
 
+    /** @param object $saved @param array<string, mixed> $expected */
+    public function changedVariantFields($saved, array $expected): array
+    {
+        foreach ($expected as $field => $value) {
+            if ($this->entityFieldMatches($saved, $field, $value)) {
+                unset($expected[$field]);
+            }
+        }
+
+        return $expected;
+    }
+
     /** @param object $saved @param mixed $expected */
     private function entityFieldMatches($saved, string $field, $expected): bool
     {

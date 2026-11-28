@@ -28,6 +28,7 @@ use Okay\Modules\Format\CoreSync\Core\ProductV4Validator;
 use Okay\Modules\Format\CoreSync\Core\ProductV5Validator;
 use Okay\Modules\Format\CoreSync\Core\VariantInventory;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
+use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
 use Okay\Modules\Format\CoreSync\Core\VariantOldPrice;
 use Okay\Modules\Format\CoreSync\Core\FeatureV5Validator;
 use Okay\Modules\Format\CoreSync\Core\FeatureLineageValidator;
@@ -189,6 +190,7 @@ class Applier
     /** @var FilterSeoApplier|null SEO фильтра (filter_seo); null — блок не применяется */
     private $filterSeoApplier;
     private $variantInventoryStore;
+    private $variantIdentifiersStore;
     private $inventoryVariantProducts = [];
     private $snapshotVariantIds = [];
     /** @var bool манифест V5 full/price_stock несёт variant_old_price 1.0.0: строки вариантов могут нести old_price */
@@ -215,7 +217,8 @@ class Applier
         ?PreviewFeatureLifecycle $previewLifecycle = null,
         ?VariantInventoryStore $variantInventoryStore = null,
         ?ProductDocumentStore $productDocumentStore = null,
-        ?FilterSeoApplier $filterSeoApplier = null
+        ?FilterSeoApplier $filterSeoApplier = null,
+        ?VariantIdentifiersStore $variantIdentifiersStore = null
     ) {
         $this->filterSeoApplier = $filterSeoApplier;
         if ($mediaPreview !== null
@@ -228,6 +231,7 @@ class Applier
         }
         $this->mediaPreview = $mediaPreview;
         $this->variantInventoryStore = $variantInventoryStore;
+        $this->variantIdentifiersStore = $variantIdentifiersStore;
         $this->featureLinkAdoptionTransaction = $featureLinkAdoptionTransaction ?? $previewLifecycle;
         $this->featureLifecycleLock = $featureLifecycleLock ?? $previewLifecycle;
         $this->entityFactory = $entityFactory;
@@ -3049,15 +3053,25 @@ class Applier
                 $stats->variantsPriceHeld++;
             }
 
+            $identifiers = VariantIdentifiersStore::fromVariant($variant);
+            if ($identifiers !== null) {
+                $target = $this->identifierVariantTarget((int) $variantRow->local_id, (int) $productRow->local_id);
+                if (!$this->mapTargetAvailable(Contract::ENTITY_VARIANT, $variantExternal, (int) $variantRow->local_id)) {
+                    throw new ManifestException('Variant identifiers mapping is already owned: ' . $variantExternal);
+                }
+                $this->reconcileVariantIdentifiers((int) $variantRow->local_id, $identifiers);
+            }
             $syncPrices = Contract::syncPrices($this->config());
             // Stock-only hashes exclude ignored money/SKU fields and distinguish the policy.
             // Re-enabling prices returns to the native full/price_stock hash for the same row.
-            $hash = $syncPrices ? $this->variantHash($variant) : hash('sha256', (string) json_encode([
+            $hash = $syncPrices ? $this->variantHash($variant, $identifiers === null) : hash('sha256', (string) json_encode([
                 'sync_prices' => false,
                 'stock' => $this->normalizedStock($variant),
             ]));
-            if ((string) $variantRow->applied_hash === $hash) {
-                $stats->skipped++; // цена/сток не изменились — идемпотентный skip
+            $applied = (string) $variantRow->applied_hash;
+            if ($applied === $hash || ($identifiers !== null && $syncPrices
+                && $applied === $this->variantHash(['sku' => (string) $target->sku] + $variant))) {
+                $stats->skipped++; // An existing legacy hash still confirms the same money/stock projection.
 
                 continue;
             }
@@ -3075,7 +3089,18 @@ class Applier
                 ];
                 $fields = $this->withOldPrice($fields, $oldPrice, $stats);
             }
-            $this->variantsEntity->update((int) $variantRow->local_id, $fields);
+            if ($identifiers !== null) {
+                $fields = $this->map->changedVariantFields($target, $fields);
+                if ($fields === []) {
+                    $stats->skipped++;
+                    continue;
+                }
+                $this->map->updateEntityChecked(
+                    $this->variantsEntity, (int) $variantRow->local_id, $fields, 'variant price_stock'
+                );
+            } else {
+                $this->variantsEntity->update((int) $variantRow->local_id, $fields);
+            }
             $this->map->setHash($variantRow, $hash);
             $stats->updated++;
         }
@@ -4659,6 +4684,10 @@ class Applier
 
             // Локализация варианта: variant-карта (bound/синхронизированный) → external_id витрины → создать.
             $mapRow = $this->map->find(Contract::ENTITY_VARIANT, $variantExternal);
+            $identifiers = VariantIdentifiersStore::fromVariant($variant);
+            if ($identifiers !== null && $this->variantIdentifiersStore === null && $this->mediaPreview === null) {
+                throw new ManifestException('Variant identifiers storage has not been upgraded');
+            }
             if (($variant['price_action'] ?? null) === Contract::FULL_VARIANT_PRICE_HOLD) {
                 $targetId = (int) ($mapRow->local_id ?? 0);
                 $targets = $targetId > 0
@@ -4694,33 +4723,23 @@ class Applier
             if (array_key_exists('price', $fields)) {
                 $fields = $this->withOldPrice($fields, $oldPrice, $stats);
             }
-            if ($mapRow !== null && $mapRow->local_id !== null) {
-                $localVariantId = (int) $mapRow->local_id;
-                if ($this->schemaMajor >= 3) {
-                    $this->map->updateEntityChecked(
-                        $this->variantsEntity,
-                        $localVariantId,
-                        $fields,
-                        'variant v3'
-                    );
-                } else {
-                    $this->variantsEntity->update($localVariantId, $fields);
-                }
-            } elseif (isset($existingByExternal[$variantExternal])) {
-                $localVariantId = (int) $existingByExternal[$variantExternal]->id;
-                if (array_key_exists('inventory', $variant)
+            $existingId = (int) ($mapRow->local_id ?? $existingByExternal[$variantExternal]->id ?? 0);
+            if ($existingId > 0) {
+                $localVariantId = $existingId;
+                if (($identifiers !== null || ($mapRow === null && array_key_exists('inventory', $variant)))
                     && !$this->mapTargetAvailable(Contract::ENTITY_VARIANT, $variantExternal, $localVariantId)) {
-                    throw new ManifestException('Variant inventory fallback is already owned: ' . $variantExternal);
+                    throw new ManifestException('Variant fallback target is already owned: ' . $variantExternal);
                 }
-                if ($this->schemaMajor >= 3) {
-                    $this->map->updateEntityChecked(
-                        $this->variantsEntity,
-                        $localVariantId,
-                        $fields,
-                        'variant v3'
-                    );
-                } else {
-                    $this->variantsEntity->update($localVariantId, $fields);
+                if ($identifiers !== null) {
+                    $target = $this->identifierVariantTarget($localVariantId, $productId);
+                    $fields = $this->map->changedVariantFields($target, $fields);
+                }
+                if ($fields !== []) {
+                    if ($this->schemaMajor >= 3 || $identifiers !== null) {
+                        $this->map->updateEntityChecked($this->variantsEntity, $localVariantId, $fields, 'variant v3');
+                    } else {
+                        $this->variantsEntity->update($localVariantId, $fields);
+                    }
                 }
             } elseif ($bindCompleted && isset($existingBySku[$fields['sku']])) {
                 $this->missingCompletedBindMapError(Contract::ENTITY_VARIANT, $variantExternal, $stats);
@@ -4738,7 +4757,18 @@ class Applier
                 }
                 $selectedLocalVariantIds[$localVariantId] = true;
             }
-            $this->recordVariantMap($variantExternal, $localVariantId, $this->variantHash($variant));
+            $hash = $this->variantHash($variant, $identifiers === null);
+            if ($identifiers !== null) {
+                $this->reconcileVariantIdentifiers($localVariantId, $identifiers);
+                $moneyFields = array_intersect_key($fields, array_flip(['price', 'currency_id', 'compare_price', 'stock']));
+                if ($existingId > 0 && $mapRow !== null && $moneyFields === []) {
+                    $hash = $mapRow->applied_hash;
+                }
+            }
+            if ($identifiers === null || $mapRow === null
+                || (int) $mapRow->local_id !== $localVariantId || $mapRow->applied_hash !== $hash) {
+                $this->recordVariantMap($variantExternal, $localVariantId, $hash);
+            }
             $this->applyVariantInventory($variant, $localVariantId);
         }
 
@@ -4763,6 +4793,28 @@ class Applier
                 $stats->deactivated++;
             }
         }
+    }
+
+    private function identifierVariantTarget(int $variantId, int $productId): object
+    {
+        $target = $this->map->findEntityOne($this->variantsEntity, ['id' => $variantId]);
+        if ($target === false || (int) $target->product_id !== $productId) {
+            throw new ManifestException('Variant identifiers mapping belongs to another product');
+        }
+
+        return $target;
+    }
+
+    /** @param array{variant_sku:string,variant_code:?string} $identifiers */
+    private function reconcileVariantIdentifiers(int $variantId, array $identifiers): void
+    {
+        if ($this->mediaPreview !== null) {
+            return;
+        }
+        if ($this->variantIdentifiersStore === null) {
+            throw new ManifestException('Variant identifiers storage has not been upgraded');
+        }
+        $this->variantIdentifiersStore->reconcile($variantId, $identifiers['variant_sku'], $identifiers['variant_code']);
     }
 
     /** @param object|null $mapRow @return array{id:int,external_id:mixed}|null */
@@ -4867,7 +4919,7 @@ class Applier
      *
      * @param array<string, mixed> $variant
      */
-    private function variantHash(array $variant): string
+    private function variantHash(array $variant, bool $includeSku = true): string
     {
         $price = (array) ($variant['price'] ?? []);
         $canonical = [
@@ -4877,6 +4929,9 @@ class Applier
             'stock'    => $this->normalizedStock($variant),
         ];
 
+        if (!$includeSku) {
+            unset($canonical['sku']);
+        }
         if (($variant['price_action'] ?? null) === Contract::FULL_VARIANT_PRICE_HOLD) {
             $canonical['price_action'] = Contract::FULL_VARIANT_PRICE_HOLD;
         }

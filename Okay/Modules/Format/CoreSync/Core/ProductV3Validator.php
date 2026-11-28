@@ -298,6 +298,10 @@ class ProductV3Validator
                 && ($variant['price_action'] ?? null) === Contract::FULL_VARIANT_PRICE_HOLD
                 && isset($variant['source_identity']);
             $allowedKeys = ['external_id', 'sku', 'price', 'stock', 'source_identity'];
+            $identifiers = VariantIdentifiersStore::fromVariant($variant);
+            if ($identifiers !== null) {
+                $allowedKeys = array_merge($allowedKeys, array_keys($identifiers));
+            }
             if ($hold) {
                 $allowedKeys[] = 'price_action';
             }

@@ -127,6 +127,9 @@ class Describer
         if ($this->settings->get(VariantInventoryStore::READY)) {
             $capabilities[VariantInventory::CAPABILITY] = ['version' => VariantInventory::VERSION];
         }
+        if ($this->settings->get(VariantIdentifiersStore::READY)) {
+            $capabilities[VariantIdentifiersStore::CAPABILITY] = ['version' => VariantIdentifiersStore::VERSION];
+        }
         $sourceIdentity = $this->productSourceIdentityCapability();
         if ($sourceIdentity !== null) {
             $capabilities['product_source_identity'] = $sourceIdentity;

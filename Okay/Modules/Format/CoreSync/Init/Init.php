@@ -14,16 +14,21 @@ use Okay\Core\Settings;
 use Okay\Entities\BrandsEntity;
 use Okay\Entities\CategoriesEntity;
 use Okay\Entities\FeaturesEntity;
+use Okay\Entities\ProductsEntity;
 use Okay\Helpers\OrdersHelper;
+use Okay\Helpers\ProductsHelper;
 use Okay\Modules\Format\CoreSync\Core\Apply\VariantMapBackfill;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
+use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
 use Okay\Modules\Format\CoreSync\Core\SyncSchedule;
 use Okay\Modules\Format\CoreSync\Core\Update\SchemaMarker;
 use Okay\Modules\Format\CoreSync\Core\Update\SchemaMigration;
 use Okay\Modules\Format\CoreSync\Core\Update\SchemaUpgrader;
 use Okay\Modules\Format\CoreSync\Extenders\OrdersHelperExtender;
 use Okay\Modules\Format\CoreSync\Extenders\ProductDocumentsDesignExtender;
+use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersKeywordFilter;
+use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
 
 class Init extends AbstractInit
 {
@@ -88,6 +93,7 @@ class Init extends AbstractInit
 
         $this->installTables($this->installSchemaMigration());
         $this->update_1_8_3();
+        $this->update_1_9_3();
 
         // Миграционный досев variant-строк карты по существующим товарам (M2→M3, §0.1). No-op на свежей.
         /** @var EntityFactory $entityFactory */
@@ -504,6 +510,17 @@ class Init extends AbstractInit
         $this->installSettings()->set(VariantInventoryStore::READY, '1');
     }
 
+    public function update_1_9_3(): void
+    {
+        $this->installSchemaMigration()->execute(
+            'CREATE TABLE IF NOT EXISTS ' . VariantIdentifiersStore::TABLE . ' ('
+            . 'variant_id INT UNSIGNED NOT NULL, variant_sku VARCHAR(255) NOT NULL, variant_code VARCHAR(255) NULL, '
+            . 'PRIMARY KEY (variant_id), KEY sku_lookup (variant_sku(191)), KEY code_lookup (variant_code(191))'
+            . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+        );
+        $this->installSettings()->set(VariantIdentifiersStore::READY, '1');
+    }
+
     public function init()
     {
         $this->registerDictionaryIdentityFields();
@@ -541,6 +558,7 @@ class Init extends AbstractInit
 
 
         $this->registerProductDocumentBlocks();
+        $this->registerVariantIdentifiers();
 
         $this->extendBackendMenu('left_catalog', [
             'format_coresync__left_catalog__title' => ['CoreSyncAdmin'],
@@ -578,6 +596,19 @@ class Init extends AbstractInit
         };
         $this->addFrontBlock(self::FRONT_DOCUMENTS_BLOCK, self::FRONT_DOCUMENTS_TEMPLATE, $callback);
         $this->addBackendBlock(self::BACKEND_DOCUMENTS_BLOCK, self::BACKEND_DOCUMENTS_TEMPLATE, $callback);
+    }
+
+    private function registerVariantIdentifiers(): void
+    {
+        $version = $this->appliedSchemaVersion();
+        if ($version === null || version_compare($version, '1.9.3', '<')) {
+            return;
+        }
+        $this->registerEntityFilter(ProductsEntity::class, 'keyword', VariantIdentifiersKeywordFilter::class, 'apply');
+        $this->registerChainExtension(
+            [ProductsHelper::class, 'attachProductData'],
+            [VariantIdentifiersProductExtender::class, 'attachVariantIdentifiers']
+        );
     }
 
     /** Задача крона CoreSync с замком планировщика, уникальным для витрины ({@see SyncSchedule}). */
