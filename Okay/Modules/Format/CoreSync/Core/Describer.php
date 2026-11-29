@@ -4,6 +4,7 @@ namespace Okay\Modules\Format\CoreSync\Core;
 
 use Okay\Core\Router;
 use Okay\Core\Settings;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Core\Apply\V5AdoptionPlan;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\DescribeUnavailableException;
@@ -158,6 +159,14 @@ class Describer
         // при следующем describe, записи обмена в его таблицах остаются (контракт filter_seo §1.3).
         if ($this->filterSeoCapability !== null && $this->filterSeoCapability->declared()) {
             $capabilities[Contract::FILTER_SEO_CAPABILITY] = FilterSeoCapability::value();
+        }
+
+        // Категорийные фильтры/предпросмотр доступны только при готовом локальном приёмнике.
+        // CategoryFeatureSettingsResolver также проверяет отдельный выключатель и готовность хранилища.
+        if (CategoryFeatureSettingsResolver::enabled($this->settings)) {
+            $capabilities[Contract::CATEGORY_FEATURE_SETTINGS_CAPABILITY] = [
+                'version' => Contract::CATEGORY_FEATURE_SETTINGS_VERSION,
+            ];
         }
 
         return [

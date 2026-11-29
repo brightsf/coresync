@@ -12,6 +12,7 @@ use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\Sha256MismatchException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\UnsupportedSchemaVersionException;
 use Okay\Modules\Format\CoreSync\Core\Update\SchemaUpgrader;
+use Okay\Modules\Format\CoreSync\Core\Update\SchemaMigrationCatalog;
 use Okay\Modules\Format\CoreSync\Core\Update\Updater;
 use Okay\Modules\Format\CoreSync\Core\Update\RetentionManager;
 use Okay\Modules\Format\CoreSync\Entities\CoreSyncJobFilesEntity;
@@ -74,6 +75,7 @@ class SyncRunner
     private $retention;
     /** @var ExchangeRetentionManager|null Verified exchange staging rotation under the same lock. */
     private $exchangeRetention;
+    private $schemaMigrationCatalog;
 
     /** Пустая очередь картинок: категорийная на schema major 1 не существует и не читается. */
     const EMPTY_IMAGE_QUEUE = ['pending' => 0, 'failed_retryable' => 0, 'exhausted' => 0];
@@ -92,7 +94,8 @@ class SyncRunner
         ?Updater $updater = null,
         ?SchemaUpgrader $schemaUpgrader = null,
         ?RetentionManager $retention = null,
-        ?ExchangeRetentionManager $exchangeRetention = null
+        ?ExchangeRetentionManager $exchangeRetention = null,
+        ?SchemaMigrationCatalog $schemaMigrationCatalog = null
     ) {
         $this->settings = $settings;
         $this->http = $http;
@@ -108,6 +111,7 @@ class SyncRunner
         $this->schemaUpgrader = $schemaUpgrader;
         $this->retention = $retention;
         $this->exchangeRetention = $exchangeRetention;
+        $this->schemaMigrationCatalog = $schemaMigrationCatalog;
     }
 
     /**
@@ -201,11 +205,14 @@ class SyncRunner
      */
     private function maybeUpgradeSchema(): bool
     {
-        if ($this->schemaUpgrader === null) {
-            return true;
+        if ($this->schemaUpgrader !== null && !$this->schemaUpgrader->upgrade()) {
+            return false;
+        }
+        if ($this->schemaMigrationCatalog !== null) {
+            $this->schemaMigrationCatalog->ensureCategoryFeatureSettings($this->settings);
         }
 
-        return $this->schemaUpgrader->upgrade();
+        return true;
     }
 
     /**

@@ -191,6 +191,8 @@ class Applier
     private $filterSeoApplier;
     private $variantInventoryStore;
     private $variantIdentifiersStore;
+    private $categoryFeatureSettings;
+    private $categoryFeatureSite;
     private $inventoryVariantProducts = [];
     private $snapshotVariantIds = [];
     /** @var bool манифест V5 full/price_stock несёт variant_old_price 1.0.0: строки вариантов могут нести old_price */
@@ -218,7 +220,9 @@ class Applier
         ?VariantInventoryStore $variantInventoryStore = null,
         ?ProductDocumentStore $productDocumentStore = null,
         ?FilterSeoApplier $filterSeoApplier = null,
-        ?VariantIdentifiersStore $variantIdentifiersStore = null
+        ?VariantIdentifiersStore $variantIdentifiersStore = null,
+        ?CategoryFeatureSettingsResolver $categoryFeatureSettings = null,
+        ?FilterSeoSiteReader $categoryFeatureSite = null
     ) {
         $this->filterSeoApplier = $filterSeoApplier;
         if ($mediaPreview !== null
@@ -232,6 +236,8 @@ class Applier
         $this->mediaPreview = $mediaPreview;
         $this->variantInventoryStore = $variantInventoryStore;
         $this->variantIdentifiersStore = $variantIdentifiersStore;
+        $this->categoryFeatureSettings = $categoryFeatureSettings;
+        $this->categoryFeatureSite = $categoryFeatureSite;
         $this->featureLinkAdoptionTransaction = $featureLinkAdoptionTransaction ?? $previewLifecycle;
         $this->featureLifecycleLock = $featureLifecycleLock ?? $previewLifecycle;
         $this->entityFactory = $entityFactory;
@@ -410,14 +416,13 @@ class Applier
                 return $status;
             }
 
-
             $this->reserveFeatureLineageEvents($lineageJournal);
-            $status = $this->applyFull($manifest, $stagingDir, $checkpoints, $isCancelled, $stats);
+            $projection = null;
+            $status = $this->applyFull($manifest, $stagingDir, $checkpoints, $isCancelled, $stats, $projection);
             if ($status === Contract::STATUS_APPLIED) {
                 $this->completeFeatureLineageEvents($lineageJournal);
             }
             $this->finishProductDocumentStore($status, $stats);
-            return $status;
         } finally {
             try {
                 if ($lifecycleLockHeld) {
@@ -429,6 +434,15 @@ class Applier
                 }
             }
         }
+
+        if ($status === Contract::STATUS_APPLIED && $projection !== null) {
+            if ($isCancelled()) {
+                return Contract::STATUS_CANCELLED;
+            }
+            $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
+        }
+
+        return $status;
     }
 
     /**
@@ -1994,7 +2008,8 @@ class Applier
         string $stagingDir,
         FileCheckpointStore $checkpoints,
         callable $isCancelled,
-        ApplyStats $stats
+        ApplyStats $stats,
+        ?array &$projection
     ): string {
         $seenProducts = [];
         foreach ($this->orderedFiles($manifest) as $file) {
@@ -2058,7 +2073,24 @@ class Applier
         if ($isCancelled()) {
             return Contract::STATUS_CANCELLED;
         }
-        $this->applyFilterSeo($manifest, $stagingDir, $stats);
+        if ($this->schemaMajor === 5 && $this->categoryFeatureSettings !== null && $this->mediaPreview === null
+            && CategoryFeatureSettingsResolver::enabled($this->settings)) {
+            $projection = (new CategoryFeatureSettingsProjection($this->reader))->prepare(
+                $manifest,
+                $stagingDir,
+                [$this->map, 'localId']
+            );
+            if ($projection !== null && $this->categoryFeatureSite !== null) {
+                $this->categoryFeatureSite->assertCategoryFeatureTransition($this->categoryFeatureSettings->active(), $projection);
+            }
+        }
+        if ($projection === null) {
+            $this->applyFilterSeo($manifest, $stagingDir, $stats);
+        } else {
+            $this->categoryFeatureSettings->withinProjection($projection, function () use ($manifest, $stagingDir, $stats): void {
+                $this->applyFilterSeo($manifest, $stagingDir, $stats, true);
+            });
+        }
         if ($this->mediaPreview !== null) {
             $this->mediaPreview->setPhase('absent');
         }
@@ -2087,23 +2119,35 @@ class Applier
 
     /**
      * SEO фильтра (filter_seo 1.0.0) после товаров и редиректов: карты словарей уже обновлены этим
-     * снимком. Ключа в манифесте нет = свои записи не трогаются. Ошибка блока не меняет статус прогона.
+     * снимком. Без ключа записи сохраняются. Если новый проект фильтров участвует в этом FULL, исключение удерживает его публикацию.
      *
      * @param array<string, mixed> $manifest
      */
-    private function applyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats): void
+    private function applyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats, bool $withProjection = false): void
     {
         if ($this->schemaMajor !== 5 || !array_key_exists(Contract::MANIFEST_FILTER_SEO_KEY, $manifest)) {
             return;
         }
         if ($this->filterSeoApplier === null || $this->mediaPreview !== null) {
+            if ($withProjection) {
+                throw new ManifestException('Category feature settings require the negotiated filter_seo block');
+            }
             $this->warning('CoreSync apply: filter_seo в манифесте, но применение SEO фильтра недоступно');
 
             return;
         }
         try {
             $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map);
+            if ($withProjection && (
+                $stats->filterSeo['landings']['failed'] > 0 || $stats->filterSeo['meta']['failed'] > 0
+                || in_array('write_failed', array_column($stats->filterSeo['issues'], 'code'), true)
+            )) {
+                throw new ManifestException('Category feature settings were held because filter_seo failed');
+            }
         } catch (\Throwable $e) {
+            if ($withProjection) {
+                throw $e;
+            }
             $this->error('CoreSync apply: filter_seo не применён: ' . $e->getMessage());
         }
     }

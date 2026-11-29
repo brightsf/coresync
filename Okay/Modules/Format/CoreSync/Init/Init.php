@@ -2,6 +2,7 @@
 
 namespace Okay\Modules\Format\CoreSync\Init;
 
+use Okay\Admin\Helpers\BackendCategoriesHelper;
 use Okay\Core\Config;
 use Okay\Core\Database;
 use Okay\Core\Design;
@@ -15,9 +16,14 @@ use Okay\Entities\BrandsEntity;
 use Okay\Entities\CategoriesEntity;
 use Okay\Entities\FeaturesEntity;
 use Okay\Entities\ProductsEntity;
+use Okay\Helpers\CategoriesHelper;
 use Okay\Helpers\OrdersHelper;
 use Okay\Helpers\ProductsHelper;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Apply\VariantMapBackfill;
+use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureSettingsExtender;
+use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
@@ -94,6 +100,7 @@ class Init extends AbstractInit
         $this->installTables($this->installSchemaMigration());
         $this->update_1_8_3();
         $this->update_1_9_3();
+        $this->installCategoryFeatureSettings();
 
         // Миграционный досев variant-строк карты по существующим товарам (M2→M3, §0.1). No-op на свежей.
         /** @var EntityFactory $entityFactory */
@@ -522,6 +529,16 @@ class Init extends AbstractInit
         $this->installSettings()->set(VariantIdentifiersStore::READY, '1');
     }
 
+    public function installCategoryFeatureSettings(): void
+    {
+        $this->installSchemaMigration()->execute(
+            'CREATE TABLE IF NOT EXISTS ' . CategoryFeatureSettingsStore::TABLE . ' ('
+            . 'scope_key CHAR(64) NOT NULL, snapshot_version BIGINT UNSIGNED NOT NULL, projection LONGTEXT NOT NULL, '
+            . 'PRIMARY KEY (scope_key)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+        );
+        $this->installSettings()->set(CategoryFeatureSettingsResolver::READY, '1');
+    }
+
     public function init()
     {
         $this->registerDictionaryIdentityFields();
@@ -560,6 +577,7 @@ class Init extends AbstractInit
 
         $this->registerProductDocumentBlocks();
         $this->registerVariantIdentifiers();
+        $this->registerCategoryFeatureSettings();
 
         $this->extendBackendMenu('left_catalog', [
             'format_coresync__left_catalog__title' => ['CoreSyncAdmin'],
@@ -610,6 +628,31 @@ class Init extends AbstractInit
             [ProductsHelper::class, 'attachProductData'],
             [VariantIdentifiersProductExtender::class, 'attachVariantIdentifiers']
         );
+    }
+
+    private function registerCategoryFeatureSettings(): void
+    {
+        $locator = ServiceLocator::getInstance();
+        if (!method_exists($locator, 'hasService') || !$locator->hasService(Config::class)) {
+            return;
+        }
+        $version = (string) $locator->getService(Config::class)->version;
+        if ($version !== '4.5.2' && ($version !== '4.2.1' || !class_exists(Okay421CategoryFeatureAdapter::class))) {
+            return;
+        }
+        $this->registerChainExtension(
+            [CategoriesHelper::class, 'getCatalogFeatures'],
+            [CategoryFeatureSettingsExtender::class, 'catalogFeatures']
+        );
+        $this->registerChainExtension(
+            [ProductsHelper::class, 'getList'],
+            [CategoryFeatureSettingsExtender::class, 'attachPreview']
+        );
+        $this->registerChainExtension(
+            [BackendCategoriesHelper::class, 'getCategory'],
+            [CategoryFeatureSettingsExtender::class, 'backendCategory']
+        );
+        $this->addFrontBlock('coresync_category_feature_preview', 'category_feature_preview.tpl');
     }
 
     /** Задача крона CoreSync с замком планировщика, уникальным для витрины ({@see SyncSchedule}). */

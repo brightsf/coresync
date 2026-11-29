@@ -132,6 +132,7 @@ class ManifestValidator
         }
 
         $this->assertVariantOldPrice($manifest, $major);
+        $this->assertCategoryFeatureSettings($manifest, $major);
 
         // v1 validation remains deliberately byte-compatible with the established consumer.
         // V2/V3 are closed boundaries; V3 adds the exact product language list checks below.
@@ -272,6 +273,8 @@ class ManifestValidator
             $allowedKeys[] = Contract::MANIFEST_FILTER_SEO_KEY;
             // variant_old_price 1.0.0: ключ вне vendored-схемы V5, допустимость решает assertVariantOldPrice().
             $allowedKeys[] = Contract::MANIFEST_VARIANT_OLD_PRICE_KEY;
+            // category_feature_settings 1.0.0 is V5 FULL only; exact marker/file parity is checked below.
+            $allowedKeys[] = Contract::MANIFEST_CATEGORY_FEATURE_SETTINGS_KEY;
         }
         $this->assertAllowedKeys($manifest, $allowedKeys, 'манифеста');
 
@@ -412,6 +415,48 @@ class ManifestValidator
             if (($names[$name] ?? 0) !== 1) {
                 throw new ManifestException('filter_seo: в пакете нет ровно одного файла ' . $name);
             }
+        }
+    }
+
+    /**
+     * category_feature_settings 1.0.0 is accepted only on V5 FULL, with exactly one plain
+     * NDJSON file when declared and no such file otherwise. price_stock never carries this policy.
+     *
+     * @param array<string, mixed> $manifest
+     */
+    private function assertCategoryFeatureSettings(array $manifest, int $major): void
+    {
+        $fileCount = 0;
+        foreach ((array) ($manifest['files'] ?? []) as $file) {
+            $file = (array) $file;
+            if (($file['name'] ?? null) === Contract::CATEGORY_FEATURE_SETTINGS_FILE) {
+                $fileCount++;
+                if (array_key_exists('role', $file) || array_key_exists('kind', $file)) {
+                    throw new ManifestException('category_feature_settings: файл должен быть обычной ndjson-записью');
+                }
+            }
+        }
+
+        if (!array_key_exists(Contract::MANIFEST_CATEGORY_FEATURE_SETTINGS_KEY, $manifest)) {
+            if ($fileCount !== 0) {
+                throw new ManifestException('category_feature_settings: файл без ключа манифеста');
+            }
+
+            return;
+        }
+
+        if ($major !== 5 || ($manifest['sync_mode'] ?? null) !== Contract::SYNC_MODE_FULL) {
+            throw new ManifestException('category_feature_settings допустим только в снимке V5 full');
+        }
+
+        $value = $manifest[Contract::MANIFEST_CATEGORY_FEATURE_SETTINGS_KEY];
+        if (!is_array($value) || count($value) !== 1
+            || !array_key_exists('version', $value)
+            || $value['version'] !== Contract::CATEGORY_FEATURE_SETTINGS_VERSION) {
+            throw new ManifestException('category_feature_settings манифеста не соответствует контракту 1.0.0');
+        }
+        if ($fileCount !== 1) {
+            throw new ManifestException('category_feature_settings: в пакете нет ровно одного файла ' . Contract::CATEGORY_FEATURE_SETTINGS_FILE);
         }
     }
 

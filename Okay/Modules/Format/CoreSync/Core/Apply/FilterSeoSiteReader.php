@@ -2,8 +2,12 @@
 
 namespace Okay\Modules\Format\CoreSync\Core\Apply;
 
+use Okay\Core\Config;
 use Okay\Core\EntityFactory;
+use Okay\Core\Modules\Modules;
+use Okay\Core\Settings;
 use Okay\Entities\FeaturesEntity;
+use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
 use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
 use Okay\Modules\Format\SeoFilter\Entities\SeoFilterEntity;
 
@@ -21,11 +25,28 @@ class FilterSeoSiteReader
     private $featureCategories = [];
     /** @var array<int, bool> */
     private $inFilter = [];
+    private $visible = [];
 
-    public function __construct(EntityFactory $entityFactory, ProductContentLanguageCatalog $languages)
-    {
+    private $categoryFeatureSettings;
+    private $modules;
+    private $config;
+    private $settings;
+    private $nativeCategoryFlags = [];
+
+    public function __construct(
+        EntityFactory $entityFactory,
+        ProductContentLanguageCatalog $languages,
+        ?CategoryFeatureSettingsResolver $categoryFeatureSettings = null,
+        ?Modules $modules = null,
+        ?Config $config = null,
+        ?Settings $settings = null
+    ) {
         $this->entityFactory = $entityFactory;
         $this->languages = $languages;
+        $this->categoryFeatureSettings = $categoryFeatureSettings;
+        $this->modules = $modules;
+        $this->config = $config;
+        $this->settings = $settings;
     }
 
     /** @return array<string, int> href_lang => id языка сайта */
@@ -39,8 +60,96 @@ class FilterSeoSiteReader
      */
     public function featureFilterable(int $featureId, int $categoryId): bool
     {
+        $policy = $this->categoryFeatureSettings === null ? null : $this->categoryFeatureSettings->forFilterSeo($categoryId);
+        if ($policy === null || $this->localAvailabilityFacet($featureId)) {
+            return $this->nativeFilterable($featureId, $categoryId);
+        }
+
+        return $this->policyFilterable($policy, $featureId) && $this->featureVisible($featureId);
+    }
+
+    /**
+     * A visible landing is a published URL. Refuse the new generation before SEO writes if it
+     * would stop one of these routes from resolving. The existing SEO exchange owns its records.
+     */
+    public function assertCategoryFeatureTransition(array $before, array $after): void
+    {
+        if ($before === $after || $this->modules === null || !$this->modules->isActiveModule('Format', 'SeoFilter')) {
+            return;
+        }
+
+        $this->reset();
+        $landings = $this->entityFactory->get(SeoFilterEntity::class);
+        foreach (array_keys($before + $after) as $categoryId) {
+            $old = $before[$categoryId] ?? null;
+            $next = $after[$categoryId] ?? null;
+            if ($old === $next) {
+                continue;
+            }
+            $pages = $landings->find(['category_id' => $categoryId, 'visible' => 1]);
+            if (!$pages) {
+                continue;
+            }
+            foreach ($landings->bindFeatures($pages) as $page) {
+                foreach ($page->features as $condition) {
+                    $featureId = (int) $condition->feature_id;
+                    $availability = $this->localAvailabilityFacet($featureId);
+                    $legacy = $next === null || $old === null || $availability ? $this->nativeFilterable($featureId, $categoryId) : false;
+                    $wasFilterable = $old === null || $availability ? $legacy : $this->policyFilterable($old, $featureId);
+                    $willFilter = $next === null || $availability ? $legacy : $this->policyFilterable($next, $featureId);
+                    if (($wasFilterable || $old === null) && !$willFilter) {
+                        throw new ManifestException('Category feature settings would disable a published SEO landing: category '
+                            . $categoryId . ', feature ' . $featureId . ', landing ' . $page->id);
+                    }
+                }
+            }
+        }
+    }
+
+    private function isOkay421(): bool
+    {
+        return $this->config !== null && $this->config->version === '4.2.1';
+    }
+
+    private function localAvailabilityFacet(int $featureId): bool
+    {
+        return $this->isOkay421() && $this->settings !== null && $featureId > 0
+            && $featureId === (int) $this->settings->get('format__filter_available_feature');
+    }
+
+    private function featureVisible(int $featureId): bool
+    {
+        if (!array_key_exists($featureId, $this->visible)) {
+            $feature = $this->entityFactory->get(FeaturesEntity::class)->findOne(['id' => $featureId]);
+            $this->visible[$featureId] = is_object($feature) && (int) ($feature->visible ?? 0) === 1;
+        }
+
+        return $this->visible[$featureId];
+    }
+
+    private function policyFilterable(array $policy, int $featureId): bool
+    {
+        foreach ($policy as $row) {
+            if ($row['feature_id'] === $featureId) {
+                return $row['show_in_filter'];
+            }
+        }
+
+        return false;
+    }
+
+    private function nativeFilterable(int $featureId, int $categoryId): bool
+    {
         /** @var FeaturesEntity $features */
         $features = $this->entityFactory->get(FeaturesEntity::class);
+        if ($this->isOkay421()) {
+            if (!isset($this->nativeCategoryFlags[$categoryId][$featureId])) {
+                $rows = $features->find(['id' => $featureId, 'category_id' => $categoryId, 'in_filter' => 1, 'visible' => 1]);
+                $this->nativeCategoryFlags[$categoryId][$featureId] = !empty($rows);
+            }
+
+            return $this->nativeCategoryFlags[$categoryId][$featureId];
+        }
         if (!array_key_exists($featureId, $this->inFilter)) {
             $feature = $features->findOne(['id' => $featureId]);
             $this->inFilter[$featureId] = is_object($feature) && (int) ($feature->in_filter ?? 0) === 1;
@@ -103,5 +212,7 @@ class FilterSeoSiteReader
     {
         $this->featureCategories = [];
         $this->inFilter = [];
+        $this->visible = [];
+        $this->nativeCategoryFlags = [];
     }
 }

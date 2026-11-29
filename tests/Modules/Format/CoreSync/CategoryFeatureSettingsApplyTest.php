@@ -1,0 +1,439 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Modules\Format\CoreSync;
+
+use Okay\Core\EntityFactory;
+use Okay\Core\Languages;
+use Okay\Core\Modules\Modules;
+use Okay\Core\Settings;
+use Okay\Entities\FeaturesEntity;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsProjection;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoReport;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
+use Okay\Modules\Format\CoreSync\Core\Contract;
+use Okay\Modules\Format\CoreSync\Core\Describer;
+use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
+use Okay\Modules\Format\CoreSync\Core\ManifestValidator;
+use Okay\Modules\Format\CoreSync\Core\NdjsonGzReader;
+use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
+use PHPUnit\Framework\TestCase;
+use Tests\Modules\Format\CoreSync\Support\BuildsApplierEnv;
+
+require_once __DIR__ . '/Support/BuildsApplierEnv.php';
+
+final class CategoryFeatureSettingsApplyTest extends TestCase
+{
+    use BuildsApplierEnv;
+    private $dir;
+
+    protected function setUp(): void
+    {
+        $this->dir = sys_get_temp_dir() . '/coresync-settings-' . bin2hex(random_bytes(8));
+        mkdir($this->dir, 0700);
+        $this->stagingDir = $this->dir;
+    }
+
+    protected function tearDown(): void
+    {
+        foreach (glob($this->dir . '/*') as $file) {
+            unlink($file);
+        }
+        rmdir($this->dir);
+    }
+
+    public function testProjectionAcceptsKeyOrderAndSeparatesEmptyNodeFromNoFile(): void
+    {
+        $setting = ['show_in_preview' => true, 'position' => 2, 'show_in_filter' => false, 'feature_external_id' => '45'];
+        $manifest = $this->package(['12' => [$setting], '13' => []]);
+        $projection = new CategoryFeatureSettingsProjection(new NdjsonGzReader());
+        $mapped = $projection->prepare($manifest, $this->dir, $this->mappedIds());
+        self::assertSame([
+            10 => [['feature_id' => 75, 'position' => 2, 'show_in_filter' => false, 'show_in_preview' => true]],
+            11 => [],
+        ], $mapped);
+        self::assertNull($projection->prepare(['files' => []], $this->dir, $this->mappedIds()));
+        self::assertSame([], $projection->prepare($this->package([]), $this->dir, $this->mappedIds()));
+    }
+
+    public function testScopeCollisionsKeepPreviousGenerationInsteadOfOr(): void
+    {
+        $rule = ['feature_external_id' => '45', 'position' => 0, 'show_in_filter' => true, 'show_in_preview' => false];
+        $map = $this->mappedIds(true);
+        $projection = new CategoryFeatureSettingsProjection(new NdjsonGzReader());
+        self::assertCount(1, $projection->prepare($this->package(['12' => [$rule], '13' => [$rule]]), $this->dir, $map));
+        $this->expectException(ManifestException::class);
+        $projection->prepare($this->package(['12' => [$rule], '13' => []]), $this->dir, $map);
+    }
+
+    public function testPresentDictionaryRowStillRequiresALocalMapping(): void
+    {
+        $rule = ['feature_external_id' => '45', 'position' => 0, 'show_in_filter' => true, 'show_in_preview' => false];
+        $manifest = $this->package(['12' => [$rule]]);
+        $projection = new CategoryFeatureSettingsProjection(new NdjsonGzReader());
+        $this->expectException(ManifestException::class);
+        $this->expectExceptionMessage('mapping missing for feature 45');
+        $projection->prepare($manifest, $this->dir, static function (string $kind): ?int {
+            return $kind === Contract::ENTITY_CATEGORY ? 10 : null;
+        });
+    }
+
+    public function testV5FullPublishesAfterApplyAndReplayKeepsGeneration(): void
+    {
+        $rule = ['feature_external_id' => '45', 'position' => 3, 'show_in_filter' => true, 'show_in_preview' => true];
+        $manifest = $this->full(['12' => [$rule], '13' => []]);
+        [$env, $resolver, $store] = $this->environment();
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $manifest)[0]);
+        $categoryId = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
+        $emptyId = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '13'])->local_id;
+        $featureId = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
+        self::assertSame([
+            ['feature_id' => $featureId, 'position' => 3, 'show_in_filter' => true, 'show_in_preview' => true],
+        ], $resolver->forCategory($categoryId));
+        self::assertSame([], $resolver->forCategory($emptyId));
+        self::assertSame(0, $env->feat->rows[$featureId]['in_filter'], 'Legacy flag is independent');
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $manifest)[0]);
+        self::assertSame(1, $store->writes);
+
+        $manifest['snapshot_version']++;
+        unset($manifest['category_feature_settings']);
+        $manifest['files'] = array_values(array_filter($manifest['files'], static function (array $file): bool {
+            return $file['name'] !== 'category-feature-settings.ndjson.gz';
+        }));
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $manifest)[0]);
+        self::assertSame(1, $store->writes);
+
+        $priceStock = array_replace($manifest, ['sync_mode' => 'price_stock', 'files' => []]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $priceStock)[0]);
+        self::assertSame(1, $store->writes);
+
+        $empty = $this->full([]);
+        $empty['snapshot_version'] = $manifest['snapshot_version'] + 1;
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $empty)[0]);
+        self::assertNull($resolver->forCategory($categoryId));
+        self::assertNull($resolver->forCategory($emptyId));
+        self::assertSame(2, $store->writes);
+    }
+
+    public function testInvalidReferenceAndCancelledApplyKeepPreviousGeneration(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        $initial = $this->full(['12' => []]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $initial)[0]);
+        $before = $resolver->active();
+        $next = $this->full(['12' => [['feature_external_id' => '999', 'position' => 0,
+            'show_in_filter' => true, 'show_in_preview' => false]]]);
+        $next['snapshot_version']++;
+        try {
+            $this->runApply($env, $next);
+            self::fail('The absent feature did not stop the new projection');
+        } catch (ManifestException $e) {
+            self::assertStringContainsString('feature in category settings', $e->getMessage());
+        }
+        self::assertSame($before, $resolver->active());
+        self::assertSame(1, $store->writes);
+        self::assertSame(Contract::STATUS_CANCELLED, $this->runApplyWithCancel($env, $next, static function (): bool {
+            return true;
+        })[0]);
+        self::assertSame($before, $resolver->active());
+        self::assertSame(1, $store->writes);
+    }
+
+    public function testCuratedListWithoutDictionaryOptionsDoesNotPublish(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        $initial = $this->full(['12' => []]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $initial)[0]);
+        $before = $resolver->active();
+        $next = $this->full(['12' => [['feature_external_id' => '45', 'position' => 0,
+            'show_in_filter' => true, 'show_in_preview' => false]]]);
+        $next['snapshot_version']++;
+        $feature = json_decode(trim(gzdecode(file_get_contents($this->dir . '/features.ndjson.gz'))), true);
+        $feature['data']['option_records'] = [];
+        $feature['data']['options'] = [];
+        $feature['hash'] = FilterSeoRowValidator::canonicalHash($feature['data']);
+        $next['files'][1] = $this->writeArchive('features.ndjson.gz', [json_encode($feature)]);
+        try {
+            $this->runApply($env, $next);
+            self::fail('A list with no options is outside V5');
+        } catch (ManifestException $e) {
+            self::assertStringContainsString('curated option set empty', $e->getMessage());
+        }
+        self::assertSame($before, $resolver->active());
+        self::assertSame(1, $store->writes);
+    }
+
+    public function testSeoReadsCandidateWithoutChangingStorefrontOrLeakingAfterError(): void
+    {
+        [, $resolver] = $this->environment();
+        $resolver->publish(1, [10 => []]);
+        $wanted = [['feature_id' => 75, 'position' => 0, 'show_in_filter' => true, 'show_in_preview' => false]];
+        try {
+            $resolver->withinProjection([10 => $wanted], function () use ($resolver, $wanted): void {
+                self::assertSame([], $resolver->forCategory(10));
+                self::assertSame($wanted, $resolver->forFilterSeo(10));
+                throw new \LogicException('SEO error');
+            });
+            self::fail('The fixture must raise an exception');
+        } catch (\LogicException $e) {
+            self::assertSame('SEO error', $e->getMessage());
+        }
+        self::assertSame([], $resolver->forFilterSeo(10));
+    }
+
+    public function testFilterSeoFailureRetainsThePublishedPolicy(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $this->full(['12' => []]))[0]);
+        $published = $resolver->active();
+        $features = $this->createMock(FeaturesEntity::class);
+        $features->method('findOne')->willReturn((object) ['visible' => 1, 'in_filter' => 0]);
+        $features->method('getFeatureCategories')->willReturn([1]);
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->with(FeaturesEntity::class)->willReturn($features);
+        $site = new FilterSeoSiteReader($factory, $this->createMock(ProductContentLanguageCatalog::class), $resolver);
+        $categoryId = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
+        $featureId = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
+        $seo = $this->createMock(FilterSeoApplier::class);
+        $seo->expects(self::once())->method('apply')->willReturnCallback(static function () use ($site, $categoryId, $featureId): array {
+            self::assertTrue($site->featureFilterable($featureId, $categoryId));
+            $report = new FilterSeoReport();
+            $report->add('landings', 'failed');
+
+            return $report->toArray();
+        });
+        $property = new \ReflectionProperty($env->applier, 'filterSeoApplier');
+        $property->setAccessible(true);
+        $property->setValue($env->applier, $seo);
+        $next = $this->full(['12' => [['feature_external_id' => '45', 'position' => 0,
+            'show_in_filter' => true, 'show_in_preview' => false]]]);
+        $next['snapshot_version']++;
+        $next['filter_seo'] = ['version' => '1.0.0'];
+        try {
+            $this->runApply($env, $next);
+            self::fail('A dependent SEO failure should stop publication');
+        } catch (ManifestException $e) {
+            self::assertStringContainsString('filter_seo failed', $e->getMessage());
+        }
+        self::assertFalse($site->featureFilterable($featureId, $categoryId));
+        self::assertSame($published, $resolver->active());
+        self::assertSame(1, $store->writes);
+    }
+
+    public function testPublishedLandingBlocksRemovalOfItsFacet(): void
+    {
+        [, $resolver] = $this->environment();
+        $landings = new class {
+            public $queries = [];
+
+            public function find(array $filter): array
+            {
+                $this->queries[] = $filter;
+
+                return [(object) ['id' => 71, 'features' => [(object) ['feature_id' => 75]]]];
+            }
+
+            public function bindFeatures(array $pages): array
+            {
+                return $pages;
+            }
+        };
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->willReturn($landings);
+        $modules = $this->createMock(Modules::class);
+        $modules->method('isActiveModule')->with('Format', 'SeoFilter')->willReturn(true);
+        $site = new FilterSeoSiteReader($factory, $this->createMock(ProductContentLanguageCatalog::class), $resolver, $modules);
+        $before = [10 => [['feature_id' => 75, 'show_in_filter' => true]]];
+        $site->assertCategoryFeatureTransition($before, $before);
+        try {
+            $site->assertCategoryFeatureTransition($before, [10 => []]);
+            self::fail('The visible landing needs its current facet');
+        } catch (ManifestException $e) {
+            self::assertStringContainsString('category 10, feature 75, landing 71', $e->getMessage());
+        }
+        self::assertSame([['category_id' => 10, 'visible' => 1]], $landings->queries);
+    }
+
+    public function testDescribeRequiresBothTheSwitchAndTheStore(): void
+    {
+        $languages = $this->createMock(ProductContentLanguageCatalog::class);
+        $languages->method('hrefLangs')->willReturn(['ru']);
+        foreach ([[false, false], [true, false], [false, true], [true, true]] as [$enabled, $ready]) {
+            $settings = $this->createMock(Settings::class);
+            $settings->method('get')->willReturnCallback(static function (string $key) use ($enabled, $ready) {
+                return [
+                    Contract::SETTINGS_KEY => ['storefront_base_url' => 'https://shop.example'],
+                    CategoryFeatureSettingsResolver::ENABLED => $enabled,
+                    CategoryFeatureSettingsResolver::READY => $ready,
+                ][$key] ?? null;
+            });
+            $describer = new class($settings, new ManifestValidator(), $languages) extends Describer {
+                protected function routePath(string $routeName, string $slugToken): string
+                {
+                    return '/' . $routeName . '/' . $slugToken;
+                }
+            };
+            $capabilities = $describer->describe()['capabilities'];
+            self::assertSame($enabled && $ready ? ['version' => '1.0.0'] : null,
+                $capabilities['category_feature_settings'] ?? null);
+        }
+    }
+
+    public function testManifestAcceptsOnlyV5FullWithMatchingFileAndMarker(): void
+    {
+        $validator = new ManifestValidator();
+        $valid = $this->full([]);
+        self::assertSame($valid, $validator->validate($validator->parse(json_encode($valid))));
+        $withoutMarker = $valid;
+        unset($withoutMarker['category_feature_settings']);
+        $withoutFile = $valid;
+        array_pop($withoutFile['files']);
+        $legacy = json_decode(file_get_contents(__DIR__ . '/fixtures/golden/manifest.json'), true);
+        $legacyMarked = $legacy + ['category_feature_settings' => ['version' => '1.0.0']];
+        $legacyWithFile = $legacy;
+        $legacyWithFile['files'][] = end($valid['files']);
+        self::assertSame($legacy, $validator->validate($legacy));
+        $invalid = [$withoutMarker, $withoutFile, $legacyMarked, $legacyWithFile, array_replace($valid, ['sync_mode' => 'price_stock']),
+            array_replace($valid, ['category_feature_settings' => ['version' => '1.1.0']])];
+        foreach ($invalid as $manifest) {
+            try {
+                $validator->validate($manifest);
+                self::fail('Expected a rejected category feature settings manifest');
+            } catch (ManifestException $e) {
+                self::assertStringContainsString('category_feature_settings', $e->getMessage());
+            }
+        }
+    }
+
+    private function environment(): array
+    {
+        $languages = $this->createMock(Languages::class);
+        $languages->method('getAllLanguages')->willReturn([
+            (object) ['id' => 1, 'href_lang' => 'ru'], (object) ['id' => 2, 'href_lang' => 'uk'],
+        ]);
+        $languages->method('getLangId')->willReturn(1);
+        $env = $this->buildEnv(['UAH' => 7], $languages);
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->willReturnCallback(static function (string $key) {
+            if ($key === Contract::SETTINGS_KEY) {
+                return ['currency_map' => ['UAH' => 7], 'lang_id' => 1, 'source_instance' => 'i18n-fixture',
+                    'channel_code' => 'site-a'];
+            }
+            return in_array($key, [CategoryFeatureSettingsResolver::ENABLED, CategoryFeatureSettingsResolver::READY], true)
+                ? '1' : null;
+        });
+        $store = new class extends CategoryFeatureSettingsStore {
+            public $writes = 0;
+            private $data = [];
+
+            public function __construct()
+            {
+            }
+
+            public function generation(string $scope): ?array
+            {
+                return $this->data[$scope] ?? null;
+            }
+
+            public function publish(string $scope, int $version, array $categories): void
+            {
+                $value = ['version' => $version, 'categories' => $categories];
+                if ($this->generation($scope) !== $value) {
+                    $this->data[$scope] = $value;
+                    ++$this->writes;
+                }
+            }
+        };
+        $resolver = new CategoryFeatureSettingsResolver($settings, $store);
+        foreach (['settings' => $settings, 'categoryFeatureSettings' => $resolver] as $name => $value) {
+            $field = new \ReflectionProperty($env->applier, $name);
+            $field->setAccessible(true);
+            $field->setValue($env->applier, $value);
+        }
+
+        return [$env, $resolver, $store];
+    }
+
+    private function full(array $settings): array
+    {
+        $package = $this->package($settings);
+        $base = json_decode(file_get_contents(__DIR__ . '/fixtures/golden-filter-seo/full/manifest.json'), true);
+        unset($base['filter_seo']);
+        $files = $package['files'];
+        $categories = [];
+        foreach (['12', '13'] as $id) {
+            $categories[] = json_encode(['external_id' => $id, 'hash' => hash('sha256', $id), 'data' => [
+                'parent_external_id' => null, 'position' => 0, 'is_active' => true,
+                'source_identity' => ['namespace' => 'okaysat', 'instance' => 'i18n-fixture', 'entity' => 'category', 'id' => $id],
+                'translations' => [
+                    ['language' => 'ru', 'name' => 'Category ' . $id, 'slug' => 'category-' . $id],
+                    ['language' => 'uk', 'name' => 'Category ' . $id, 'slug' => 'category-' . $id],
+                ],
+                'image' => null,
+            ]]);
+        }
+        $files[0] = $this->writeArchive('categories.ndjson.gz', $categories);
+        $features = gzdecode(file_get_contents(__DIR__ . '/fixtures/golden-filter-seo/full/features.ndjson.gz'));
+        $feature = json_decode(explode("\n", $features)[0], true);
+        $feature['external_id'] = '45';
+        $feature['data']['type'] = 'list';
+        $feature['data']['filterable'] = false;
+        $feature['hash'] = FilterSeoRowValidator::canonicalHash($feature['data']);
+        $files[1] = $this->writeArchive('features.ndjson.gz', [json_encode($feature, JSON_UNESCAPED_UNICODE)]);
+
+        return array_replace($base, $package, ['channel_code' => 'site-a', 'snapshot_version' => 2, 'files' => $files]);
+    }
+
+    private function writeArchive(string $name, array $lines): array
+    {
+        $compressed = gzencode(implode("\n", $lines) . "\n");
+        file_put_contents($this->dir . '/' . $name, $compressed);
+
+        return ['name' => $name, 'rows' => count($lines), 'sha256' => hash('sha256', $compressed), 'bytes' => strlen($compressed)];
+    }
+
+    private function mappedIds(bool $collapse = false): callable
+    {
+        return static function (string $kind, string $external) use ($collapse): ?int {
+            if ($kind === Contract::ENTITY_CATEGORY) {
+                return $external === '12' || $collapse ? 10 : 11;
+            }
+            return $external === '45' ? 75 : null;
+        };
+    }
+
+    private function package(array $rows): array
+    {
+        $files = [];
+        foreach (['categories' => ['12', '13'], 'features' => ['45']] as $file => $ids) {
+            $body = '';
+            foreach ($ids as $id) {
+                $body .= json_encode(['external_id' => $id, 'hash' => str_repeat('a', 64), 'data' => ['type' => 'list']]) . "\n";
+            }
+            $name = $file . '.ndjson.gz';
+            file_put_contents($this->dir . '/' . $name, gzencode($body));
+            $files[] = ['name' => $name];
+        }
+        $body = '';
+        foreach ($rows as $id => $features) {
+            $canonical = array_map(static function (array $item): array {
+                ksort($item);
+                return $item;
+            }, $features);
+            $body .= json_encode(['data' => ['features' => $features], 'external_id' => (string) $id,
+                'hash' => hash('sha256', json_encode(['features' => $canonical], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE))]) . "\n";
+        }
+        $name = 'category-feature-settings.ndjson.gz';
+        $archive = gzencode($body);
+        file_put_contents($this->dir . '/' . $name, $archive);
+        $files[] = ['name' => $name, 'rows' => count($rows), 'sha256' => hash('sha256', $archive), 'bytes' => strlen($archive)];
+
+        return ['schema_version' => '5.0.0', 'sync_mode' => 'full',
+            'category_feature_settings' => ['version' => '1.0.0'], 'files' => $files];
+    }
+}
