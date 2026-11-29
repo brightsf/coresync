@@ -69,8 +69,8 @@ class FilterSeoSiteReader
     }
 
     /**
-     * A visible landing is a published URL. Refuse the new generation before SEO writes if it
-     * would stop one of these routes from resolving. The existing SEO exchange owns its records.
+     * A visible landing remaining after this FULL is a published URL. Keep the active generation
+     * if the candidate would break such a route.
      */
     public function assertCategoryFeatureTransition(array $before, array $after): void
     {

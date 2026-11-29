@@ -97,6 +97,9 @@ class ApplyStats
      */
     public $filterSeo;
 
+    /** @var array{status: string, warning: string}|null Outcome of a held category projection. */
+    public $categoryFeatureSettings;
+
     // --- bind ---
     /** @var int связанные пары (товар/вариант) */
     public $bound = 0;
@@ -147,7 +150,9 @@ class ApplyStats
         ] + ($this->variantOldPrice ? [
             'old_price_written' => $this->oldPriceWritten,
             'old_price_cleared' => $this->oldPriceCleared,
-        ] : []) + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : []);
+        ] : []) + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : [])
+            + ($this->categoryFeatureSettings !== null
+                ? [Contract::MANIFEST_CATEGORY_FEATURE_SETTINGS_KEY => $this->categoryFeatureSettings] : []);
     }
 
     /**

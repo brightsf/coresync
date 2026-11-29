@@ -15,6 +15,7 @@ use Okay\Entities\ProductsEntity;
 use Okay\Entities\VariantsEntity;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\CategoryV2Validator;
+use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CurrencyNotMappedException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\FeatureLifecycleConflict;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
@@ -436,10 +437,15 @@ class Applier
         }
 
         if ($status === Contract::STATUS_APPLIED && $projection !== null) {
+            // A cancellation after catalog application leaves the candidate unpublished for replay.
             if ($isCancelled()) {
                 return Contract::STATUS_CANCELLED;
             }
-            $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
+            try {
+                $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
+            } catch (\Throwable $e) {
+                $this->holdCategoryFeatureSettings($stats, $e);
+            }
         }
 
         return $status;
@@ -2075,21 +2081,33 @@ class Applier
         }
         if ($this->schemaMajor === 5 && $this->categoryFeatureSettings !== null && $this->mediaPreview === null
             && CategoryFeatureSettingsResolver::enabled($this->settings)) {
-            $projection = (new CategoryFeatureSettingsProjection($this->reader))->prepare(
-                $manifest,
-                $stagingDir,
-                [$this->map, 'localId']
-            );
-            if ($projection !== null && $this->categoryFeatureSite !== null) {
-                $this->categoryFeatureSite->assertCategoryFeatureTransition($this->categoryFeatureSettings->active(), $projection);
+            try {
+                $projection = (new CategoryFeatureSettingsProjection($this->reader))->prepare(
+                    $manifest,
+                    $stagingDir,
+                    [$this->map, 'localId']
+                );
+            } catch (\Throwable $e) {
+                $this->holdCategoryFeatureSettings($stats, $e);
             }
         }
         if ($projection === null) {
             $this->applyFilterSeo($manifest, $stagingDir, $stats);
         } else {
-            $this->categoryFeatureSettings->withinProjection($projection, function () use ($manifest, $stagingDir, $stats): void {
-                $this->applyFilterSeo($manifest, $stagingDir, $stats, true);
-            });
+            try {
+                $this->categoryFeatureSettings->withinProjection($projection,
+                    function () use ($manifest, $stagingDir, $stats, $projection): void {
+                        $this->applyFilterSeo($manifest, $stagingDir, $stats, true);
+                        if ($this->categoryFeatureSite !== null) {
+                            $this->categoryFeatureSite->assertCategoryFeatureTransition(
+                                $this->categoryFeatureSettings->active(), $projection
+                            );
+                        }
+                    });
+            } catch (\Throwable $e) {
+                $projection = null;
+                $this->holdCategoryFeatureSettings($stats, $e);
+            }
         }
         if ($this->mediaPreview !== null) {
             $this->mediaPreview->setPhase('absent');
@@ -2117,6 +2135,13 @@ class Applier
         return $held ? Contract::STATUS_HELD : Contract::STATUS_APPLIED;
     }
 
+    private function holdCategoryFeatureSettings(ApplyStats $stats, \Throwable $error): void
+    {
+        $message = $error instanceof CoreSyncException ? $error->getMessage() : 'Unexpected category feature settings failure';
+        $stats->categoryFeatureSettings = ['status' => Contract::STATUS_HELD, 'warning' => $message];
+        $this->warning('CoreSync: category_feature_settings held: ' . $message);
+    }
+
     /**
      * SEO фильтра (filter_seo 1.0.0) после товаров и редиректов: карты словарей уже обновлены этим
      * снимком. Без ключа записи сохраняются. Если новый проект фильтров участвует в этом FULL, исключение удерживает его публикацию.
@@ -2138,10 +2163,7 @@ class Applier
         }
         try {
             $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map);
-            if ($withProjection && (
-                $stats->filterSeo['landings']['failed'] > 0 || $stats->filterSeo['meta']['failed'] > 0
-                || in_array('write_failed', array_column($stats->filterSeo['issues'], 'code'), true)
-            )) {
+            if ($withProjection && $this->filterSeoApplier->hasFailures()) {
                 throw new ManifestException('Category feature settings were held because filter_seo failed');
             }
         } catch (\Throwable $e) {

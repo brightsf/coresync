@@ -134,6 +134,12 @@ class FilterSeoApplier
         return $this->report->toArray();
     }
 
+    /** Check the complete report before its issue list is truncated for the wire payload. */
+    public function hasFailures(): bool
+    {
+        return $this->report !== null && $this->report->hasFailures();
+    }
+
     /** @param array<string, mixed> $spec */
     private function applyFile(string $kind, string $path, array $spec): void
     {
