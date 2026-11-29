@@ -143,11 +143,49 @@ final class CategoryFeatureSettingsExchange extends TestCase
         self::assertStringNotContainsString('name="features[', $managedHtml);
     }
 
+    public function testSubcategoryTileKeepsNativeFeaturesOnManagedParentPage(): void
+    {
+        $legacy = (object) ['name' => 'Subcategory feature', 'values' => ['Native value']];
+        [, $tile] = $this->renderTheme([], null, [$legacy], true);
+
+        self::assertStringContainsString('Subcategory feature', $tile);
+        self::assertStringNotContainsString('style="height: auto;', $tile);
+    }
+
+    public function testLegacyExclusionsIgnoreJsonObjects(): void
+    {
+        $facet = (object) ['id' => 9, 'name' => 'Flow', 'url' => 'flow', 'range' => false, 'features_values' => []];
+        [$panel] = $this->renderTheme([9 => $facet], null, [], false, '{"0":9}');
+
+        self::assertStringContainsString('data-feature="9"', $panel);
+    }
+
     private function assertTheme(array $facets, array $preview, array $legacyTile, bool $managed): void
+    {
+        [$panel, $tile] = $this->renderTheme($facets, $preview, $legacyTile, $managed);
+        self::assertStringContainsString('SKU-1', $tile);
+        self::assertStringContainsString('BrandCo', $tile);
+        if ($managed) {
+            self::assertStringContainsString('style="height: auto; min-height: 105px"', $tile);
+            self::assertStringNotContainsString('Old tile', $tile);
+            if ($facets !== []) {
+                self::assertStringContainsString('href="/published/flow-20"', $panel);
+                self::assertLessThan(strpos($panel, 'data-feature="9"'), strpos($panel, 'data-feature="4"'));
+                self::assertStringContainsString('20 &amp; 30', $tile);
+            }
+        } else {
+            self::assertStringNotContainsString('style="height: auto;', $tile);
+            self::assertStringNotContainsString('data-feature="9"', $panel);
+            self::assertStringContainsString('data-feature="7"', $panel);
+            self::assertStringContainsString('Old tile', $tile);
+        }
+    }
+
+    private function renderTheme(array $facets, ?array $preview, array $legacyTile, bool $managed, string $excludedFeatures = '[9]'): array
     {
         $smarty = $this->smarty();
         $smarty->assign(self::MANAGED, $managed);
-        $smarty->assign('category', (object) ['excluded_features' => '[9]']);
+        $smarty->assign('category', (object) ['excluded_features' => $excludedFeatures]);
         $smarty->assign('catalog_features', $facets);
         $smarty->assign('selected_catalog_features', []);
         $smarty->assign('seoFilterPagesUrls', ['/published/flow-20']);
@@ -167,31 +205,20 @@ final class CategoryFeatureSettingsExchange extends TestCase
             self::assertSame(100, $args['vars']['coresync_preview_product']->id);
             return implode('', array_map(static function (array $row): string {
                 return '<p>' . htmlspecialchars($row['name']) . ': ' . htmlspecialchars(implode(', ', $row['values'])) . '</p>';
-            }, $args['vars']['coresync_preview_product']->coresync_category_feature_preview));
+            }, $args['vars']['coresync_preview_product']->coresync_category_feature_preview ?? []));
         });
-        $smarty->assign('product', (object) [
+        $product = (object) [
             'id' => 100,
-            'coresync_category_feature_preview' => $preview[100] ?? [],
             'brand' => 'BrandCo', 'variant' => (object) ['sku' => 'SKU-1'], 'main_features' => $legacyTile,
-        ]);
-        $panel = $smarty->fetch('string:' . $this->fragment('features.tpl', '{* catalog_features filter *}', '{* Other filters *}'));
-        $tile = $smarty->fetch('string:' . $this->fragment('product_list.tpl', '<div class="product_preview__features"', '<div class="product_preview__bottom">', '</div>'));
-        self::assertStringContainsString('SKU-1', $tile);
-        self::assertStringContainsString('BrandCo', $tile);
-        if ($managed) {
-            self::assertStringContainsString('style="height: auto; min-height: 105px"', $tile);
-            self::assertStringNotContainsString('Old tile', $tile);
-            if ($facets !== []) {
-                self::assertStringContainsString('href="/published/flow-20"', $panel);
-                self::assertLessThan(strpos($panel, 'data-feature="9"'), strpos($panel, 'data-feature="4"'));
-                self::assertStringContainsString('20 &amp; 30', $tile);
-            }
-        } else {
-            self::assertStringNotContainsString('style="height: auto;', $tile);
-            self::assertStringNotContainsString('data-feature="9"', $panel);
-            self::assertStringContainsString('data-feature="7"', $panel);
-            self::assertStringContainsString('Old tile', $tile);
+        ];
+        if ($preview !== null) {
+            $product->coresync_category_feature_preview = $preview[100] ?? [];
         }
+        $smarty->assign('product', $product);
+        $panel = $smarty->fetch('string:' . $this->fragment('features.tpl', '{* catalog_features filter *}', '{* Other filters *}'));
+        $tile = $smarty->fetch('string:' . $this->fragment('product_list.tpl', '{$has_managed_preview = ', '<div class="product_preview__bottom">', '</div>'));
+
+        return [$panel, $tile];
     }
 
     private function parse(array $facets, array $values, string $uri, ?array $seo = null)
