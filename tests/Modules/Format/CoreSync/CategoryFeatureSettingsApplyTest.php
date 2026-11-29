@@ -19,14 +19,19 @@ use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\Describer;
+use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
+use Okay\Modules\Format\CoreSync\Core\FilterSeoCapability;
 use Okay\Modules\Format\CoreSync\Core\ManifestValidator;
 use Okay\Modules\Format\CoreSync\Core\NdjsonGzReader;
 use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Tests\Modules\Format\CoreSync\Support\BuildsApplierEnv;
+use Tests\Modules\Format\CoreSync\Support\FakeSeoFilterExchangeApi;
 
 require_once __DIR__ . '/Support/BuildsApplierEnv.php';
+require_once __DIR__ . '/Support/FakeSeoFilterExchangeApi.php';
 
 final class CategoryFeatureSettingsApplyTest extends TestCase
 {
@@ -209,10 +214,12 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $featureId = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
         $seo = $this->createMock(FilterSeoApplier::class);
         $seo->method('hasFailures')->willReturn(true);
-        $seo->expects(self::once())->method('apply')->willReturnCallback(static function () use ($site, $categoryId, $featureId): array {
-            self::assertTrue($site->featureFilterable($featureId, $categoryId));
+        $seen = [];
+        $seo->expects(self::exactly(2))->method('apply')->willReturnCallback(static function () use ($site, $categoryId, $featureId, &$seen): array {
+            $candidate = $site->featureFilterable($featureId, $categoryId);
+            $seen[] = $candidate;
             $report = new FilterSeoReport();
-            $report->add('landings', 'failed');
+            $report->add('landings', $candidate ? 'failed' : 'disabled');
 
             return $report->toArray();
         });
@@ -225,7 +232,9 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $next['filter_seo'] = ['version' => '1.0.0'];
         [$status, $stats] = $this->runApply($env, $next);
         self::assertSame(Contract::STATUS_APPLIED, $status);
-        self::assertSame(1, $stats->filterSeo['landings']['failed']);
+        self::assertSame([true, false], $seen);
+        self::assertSame(0, $stats->filterSeo['landings']['failed']);
+        self::assertSame(1, $stats->filterSeo['landings']['disabled']);
         self::assertStringContainsString('filter_seo failed', $stats->toArray()['category_feature_settings']['warning']);
         self::assertFalse($site->featureFilterable($featureId, $categoryId));
         self::assertSame($published, $resolver->active());
@@ -296,6 +305,149 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertSame(1, $stats->filterSeo['landings']['deleted']);
         self::assertSame([], $resolver->forCategory($category));
         self::assertSame(2, $store->writes);
+    }
+
+    public function testHeldProjectionReappliesSeoToPublishedFacets(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        $rule = ['feature_external_id' => '45', 'position' => 0, 'show_in_filter' => true, 'show_in_preview' => false];
+        $initial = $this->full(['12' => [$rule], '13' => []]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $initial)[0]);
+        $published = $resolver->active();
+        $old = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
+        $feature = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
+        $manual = new class {
+            public $page;
+
+            public function find(array $filter): array
+            {
+                return $this->page->category_id === $filter['category_id'] ? [$this->page] : [];
+            }
+
+            public function bindFeatures(array $pages): array
+            {
+                return $pages;
+            }
+        };
+        $api = new FakeSeoFilterExchangeApi();
+        $manualId = $api->seedManualLanding('manual-landing', ['category_id' => $old]);
+        $manual->page = (object) ['id' => $manualId, 'category_id' => $old, 'brand_id' => null, 'features' => [
+            (object) ['feature_id' => $feature, 'feature_value_id' => 1, 'feature_url' => 'material', 'value_url' => 'steel'],
+        ]];
+        $features = $this->createMock(FeaturesEntity::class);
+        $features->method('findOne')->willReturn((object) ['visible' => 1]);
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->willReturnCallback(static function (string $class) use ($features, $manual) {
+            return $class === FeaturesEntity::class ? $features : $manual;
+        });
+        $modules = $this->createMock(Modules::class);
+        $modules->method('isActiveModule')->willReturn(true);
+        $languages = $this->createMock(ProductContentLanguageCatalog::class);
+        $languages->method('localIdsByHrefLang')->willReturn(['ru' => 1, 'uk' => 2]);
+        $site = new FilterSeoSiteReader($factory, $languages, $resolver, $modules);
+        $capability = $this->createMock(FilterSeoCapability::class);
+        $capability->method('api')->willReturnCallback(static function () use ($api, $env): FakeSeoFilterExchangeApi {
+            // The exchange starts after dictionary application. Supply the site's existing option map.
+            $key = ['entity_type' => Contract::ENTITY_FEATURE_VALUE, 'external_id' => '45:9011'];
+            if (!$env->map->findOne($key)) {
+                $env->map->add($key + ['local_id' => 1, 'applied_hash' => 'fixture']);
+            }
+
+            return $api;
+        });
+        $this->setSeoFixtures($env->applier, [
+            'filterSeoApplier' => new FilterSeoApplier($capability, $site),
+            'categoryFeatureSite' => $site,
+        ]);
+        $next = $this->full(['12' => [], '13' => [$rule]]);
+        $next['snapshot_version']++;
+        $next['filter_seo'] = ['version' => '1.0.0'];
+        $golden = gzdecode(file_get_contents(__DIR__ . '/fixtures/golden-filter-seo/full/filter-landings.ndjson.gz'));
+        $row = json_decode(explode("\n", $golden)[0], true);
+        $row['data']['brand_external_id'] = null;
+        $row['data']['redirect_from'] = [];
+        $row['data']['conditions'][0]['feature_external_id'] = '45';
+        $lines = [];
+        foreach (['12' => '41', '13' => '42'] as $category => $id) {
+            $row['external_id'] = $id;
+            $row['data']['category_external_id'] = (string) $category;
+            $row['data']['slug'] = 'material-' . $category;
+            $row['hash'] = FilterSeoRowValidator::canonicalHash($row['data']);
+            $lines[] = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        }
+        $next['files'][] = $this->writeArchive('filter-landings.ndjson.gz', $lines);
+        $next['files'][] = $this->writeArchive('filter-meta.ndjson.gz', []);
+        [$status, $stats] = $this->runApply($env, $next);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertStringContainsString('landing ' . $manualId, $stats->categoryFeatureSettings['warning']);
+        self::assertTrue($api->getLanding($manualId)['visible']);
+        self::assertTrue($api->landingByExternal('41')['visible']);
+        self::assertFalse($api->landingByExternal('42')['visible']);
+        self::assertSame('feature_not_filterable', $api->landingByExternal('42')['disabled_reason']);
+        self::assertSame(1, $stats->filterSeo['landings']['disabled']);
+        self::assertSame($published, $resolver->active());
+        self::assertSame(1, $store->writes);
+    }
+
+    public function testUnexpectedSeoFailureLogsCauseLocallyAndRetriesWithPublishedPolicy(): void
+    {
+        [$env, $resolver] = $this->environment();
+        $details = 'adoption readback mismatch';
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::once())->method('warning')->with(self::callback(static function (string $warning) use ($details): bool {
+            return strpos($warning, 'RuntimeException') !== false && strpos($warning, $details) !== false;
+        }));
+        $calls = [];
+        $seo = $this->createMock(FilterSeoApplier::class);
+        $seo->method('apply')->willReturnCallback(static function () use ($resolver, $details, &$calls): array {
+            $calls[] = $resolver->forFilterSeo(1);
+            if (count($calls) === 1) {
+                throw new \RuntimeException($details);
+            }
+
+            return (new FilterSeoReport())->toArray();
+        });
+        $this->setSeoFixtures($env->applier, ['filterSeoApplier' => $seo, 'logger' => $logger]);
+        $manifest = $this->full(['12' => []]);
+        $manifest['filter_seo'] = ['version' => '1.0.0'];
+        [$status, $stats] = $this->runApply($env, $manifest);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertSame('Unexpected category feature settings failure', $stats->categoryFeatureSettings['warning']);
+        self::assertSame([[], null], $calls);
+    }
+
+    public function testPublicationFailureAlsoReappliesSeoToPublishedPolicy(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $this->full(['12' => []]))[0]);
+        $published = $resolver->active();
+        $category = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
+        $store->rejectPublication = true;
+        $calls = [];
+        $seo = $this->createMock(FilterSeoApplier::class);
+        $seo->method('apply')->willReturnCallback(static function () use ($resolver, $category, &$calls): array {
+            $calls[] = $resolver->forFilterSeo($category);
+
+            return (new FilterSeoReport())->toArray();
+        });
+        $this->setSeoFixtures($env->applier, ['filterSeoApplier' => $seo]);
+        $next = $this->full([]);
+        $next['snapshot_version']++;
+        $next['filter_seo'] = ['version' => '1.0.0'];
+        [$status, $stats] = $this->runApply($env, $next);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertSame('Publication rejected', $stats->categoryFeatureSettings['warning']);
+        self::assertSame([null, []], $calls);
+        self::assertSame($published, $resolver->active());
+    }
+
+    private function setSeoFixtures(object $applier, array $fixtures): void
+    {
+        foreach ($fixtures as $name => $value) {
+            $property = new \ReflectionProperty($applier, $name);
+            $property->setAccessible(true);
+            $property->setValue($applier, $value);
+        }
     }
 
     public function testOkay421SeoUsesNativeCategoryFacetWithoutCapabilityAndKeepsAvailability(): void
@@ -429,6 +581,7 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         });
         $store = new class extends CategoryFeatureSettingsStore {
             public $writes = 0;
+            public $rejectPublication = false;
             private $data = [];
 
             public function __construct()
@@ -442,6 +595,9 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
 
             public function publish(string $scope, int $version, array $categories): void
             {
+                if ($this->rejectPublication) {
+                    throw new CoreSyncException('Publication rejected');
+                }
                 $value = ['version' => $version, 'categories' => $categories];
                 if ($this->generation($scope) !== $value) {
                     $this->data[$scope] = $value;

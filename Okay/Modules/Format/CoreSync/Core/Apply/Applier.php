@@ -348,6 +348,7 @@ class Applier
             $this->preflightV3Products($manifest, $stagingDir);
         }
         $restoreLanguageId = $this->schemaMajor >= 3 ? (int) $this->languages->getLangId() : null;
+        $projection = null;
         try {
             $this->boot();
             // All native applies share this catalog lock, even if an operator changes the configured scope.
@@ -418,12 +419,16 @@ class Applier
             }
 
             $this->reserveFeatureLineageEvents($lineageJournal);
-            $projection = null;
             $status = $this->applyFull($manifest, $stagingDir, $checkpoints, $isCancelled, $stats, $projection);
             if ($status === Contract::STATUS_APPLIED) {
                 $this->completeFeatureLineageEvents($lineageJournal);
             }
             $this->finishProductDocumentStore($status, $stats);
+        } catch (\Throwable $e) {
+            if ($projection !== null) {
+                $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
+            }
+            throw $e;
         } finally {
             try {
                 if ($lifecycleLockHeld) {
@@ -436,17 +441,23 @@ class Applier
             }
         }
 
-        if ($status === Contract::STATUS_APPLIED && $projection !== null) {
-            // A cancellation after catalog application leaves the candidate unpublished for replay.
+        if ($projection === null) {
+            return $status;
+        }
+        if ($status === Contract::STATUS_APPLIED) {
             if ($isCancelled()) {
-                return Contract::STATUS_CANCELLED;
-            }
-            try {
-                $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
-            } catch (\Throwable $e) {
-                $this->holdCategoryFeatureSettings($stats, $e);
+                $status = Contract::STATUS_CANCELLED;
+            } else {
+                try {
+                    $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
+
+                    return $status;
+                } catch (\Throwable $e) {
+                    $this->holdCategoryFeatureSettings($stats, $e);
+                }
             }
         }
+        $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
 
         return $status;
     }
@@ -2107,6 +2118,7 @@ class Applier
             } catch (\Throwable $e) {
                 $projection = null;
                 $this->holdCategoryFeatureSettings($stats, $e);
+                $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
             }
         }
         if ($this->mediaPreview !== null) {
@@ -2137,9 +2149,18 @@ class Applier
 
     private function holdCategoryFeatureSettings(ApplyStats $stats, \Throwable $error): void
     {
-        $message = $error instanceof CoreSyncException ? $error->getMessage() : 'Unexpected category feature settings failure';
+        $expected = $error instanceof CoreSyncException;
+        $message = $expected ? $error->getMessage() : 'Unexpected category feature settings failure';
         $stats->categoryFeatureSettings = ['status' => Contract::STATUS_HELD, 'warning' => $message];
-        $this->warning('CoreSync: category_feature_settings held: ' . $message);
+        $details = $expected ? $message : get_class($error) . ': ' . $error->getMessage();
+        $this->warning('CoreSync: category_feature_settings held: ' . $details);
+    }
+
+    /** Re-evaluate the same SEO snapshot after the candidate context has been cleared. */
+    private function reapplyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats): void
+    {
+        $stats->filterSeo = null;
+        $this->applyFilterSeo($manifest, $stagingDir, $stats);
     }
 
     /**
