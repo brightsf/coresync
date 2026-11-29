@@ -4,11 +4,22 @@ namespace Okay\Modules\Format\CoreSync\Init;
 
 use Aura\Sql\ExtendedPdo;
 use Okay\Core\Config;
+use Okay\Core\Design;
+use Okay\Core\Modules\Modules;
+use Okay\Core\ServiceLocator;
+use Okay\Entities\FeaturesEntity;
+use Okay\Entities\FeaturesValuesEntity;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
 use Okay\Core\OkayContainer\Reference\ServiceReference as SR;
 use Okay\Core\Settings;
 use Okay\Modules\Format\CoreSync\Core\Apply\Applier;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
+use Okay\Modules\Format\CoreSync\Frontend\CategoryFeaturePlatformAdapter;
+use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureSettingsExtender;
+use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
+use Okay\Modules\Format\CoreSync\Frontend\Okay452CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
 use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
@@ -65,7 +76,31 @@ use Okay\Modules\Format\CoreSync\Core\Update\TarSafeExtractor;
 use Okay\Modules\Format\CoreSync\Core\Update\Updater;
 use Psr\Log\LoggerInterface;
 
+$useOkay421Adapter = false;
+if (class_exists(Okay421CategoryFeatureAdapter::class)) {
+    $locator = ServiceLocator::getInstance();
+    $useOkay421Adapter = $locator->hasService(Config::class)
+        && (string) $locator->getService(Config::class)->version === '4.2.1';
+}
+
 return [
+    CategoryFeatureSettingsStore::class => [
+        'class' => CategoryFeatureSettingsStore::class,
+        'arguments' => [new SR(Database::class), new SR(QueryFactory::class)],
+    ],
+    CategoryFeatureSettingsResolver::class => [
+        'class' => CategoryFeatureSettingsResolver::class,
+        'arguments' => [new SR(Settings::class), new SR(CategoryFeatureSettingsStore::class)],
+    ],
+    CategoryFeaturePlatformAdapter::class => $useOkay421Adapter
+        ? ['class' => Okay421CategoryFeatureAdapter::class,
+            'arguments' => [new SR(FeaturesEntity::class), new SR(FeaturesValuesEntity::class), new SR(Settings::class)]]
+        : ['class' => Okay452CategoryFeatureAdapter::class, 'arguments' => [new SR(EntityFactory::class)]],
+    CategoryFeatureSettingsExtender::class => [
+        'class' => CategoryFeatureSettingsExtender::class,
+        'arguments' => [new SR(CategoryFeatureSettingsResolver::class), new SR(CategoryFeaturePlatformAdapter::class),
+            new SR(Design::class)],
+    ],
     SnapshotHttpClient::class => [
         'class' => SnapshotHttpClient::class,
         'arguments' => [
@@ -83,6 +118,10 @@ return [
         'arguments' => [
             new SR(EntityFactory::class),
             new SR(ProductContentLanguageCatalog::class),
+            new SR(CategoryFeatureSettingsResolver::class),
+            new SR(Modules::class),
+            new SR(Config::class),
+            new SR(Settings::class),
         ],
     ],
     FilterSeoApplier::class => [
@@ -293,6 +332,8 @@ return [
             new SR(ProductDocumentStore::class),
             new SR(FilterSeoApplier::class),
             new SR(VariantIdentifiersStore::class),
+            new SR(CategoryFeatureSettingsResolver::class),
+            new SR(FilterSeoSiteReader::class),
         ],
     ],
     ArtifactDownloader::class => [
@@ -448,6 +489,7 @@ return [
             new SR(SchemaUpgrader::class),
             new SR(RetentionManager::class),
             new SR(ExchangeRetentionManager::class),
+            new SR(SchemaMigrationCatalog::class),
         ],
     ],
 ];

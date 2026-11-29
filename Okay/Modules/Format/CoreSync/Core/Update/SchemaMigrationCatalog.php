@@ -4,7 +4,9 @@ namespace Okay\Modules\Format\CoreSync\Core\Update;
 
 use Okay\Core\Config;
 use Okay\Core\EntityFactory;
+use Okay\Core\Settings;
 use Okay\Entities\ModulesEntity;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Init\Init;
 
 /**
@@ -78,6 +80,18 @@ class SchemaMigrationCatalog
         uksort($migrations, 'version_compare');
 
         return $migrations;
+    }
+
+    /** The negotiated add-on has independent storage readiness until the integrated release is numbered. */
+    public function ensureCategoryFeatureSettings(Settings $settings): void
+    {
+        if (!CategoryFeatureSettingsResolver::requested($settings) || CategoryFeatureSettingsResolver::ready($settings)) {
+            return;
+        }
+        $init = $this->buildInit();
+        if ($init !== null) {
+            $init->installCategoryFeatureSettings();
+        }
     }
 
     /** Построить живой Init модуля (moduleId из __modules). null — модуль не найден в БД. */

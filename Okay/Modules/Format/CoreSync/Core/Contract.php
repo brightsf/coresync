@@ -60,6 +60,13 @@ class Contract
     const ENTITY_FILTER_LANDING = 'filter_landing';
     const ENTITY_FILTER_META = 'filter_meta';
 
+    /** Category filter/preview rules applied from a V5 FULL snapshot. */
+    const CATEGORY_FEATURE_SETTINGS_CAPABILITY = 'category_feature_settings';
+    const CATEGORY_FEATURE_SETTINGS_VERSION = '1.0.0';
+    const MANIFEST_CATEGORY_FEATURE_SETTINGS_KEY = 'category_feature_settings';
+    const CATEGORY_FEATURE_SETTINGS_FILE = 'category-feature-settings.ndjson.gz';
+    const ENTITY_CATEGORY_FEATURE_SETTINGS = 'category_feature_settings';
+
     /**
      * Старая цена варианта (variant_old_price 1.0.0, истина в b2bCRM
      * docs/contracts/satellite/variant-old-price/v1, ADR-0068). Поле витрины ok_variants.compare_price
