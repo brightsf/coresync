@@ -4,6 +4,18 @@
     "site": "https://t.me/formatiai"
   },
   "modifications": {
+    "backend": [
+      {
+        "file": "category.tpl",
+        "changes": [
+          {
+            "find": "<div class=\"okay_list products_list fn_sort_list\">",
+            "appendBefore": "category_settings_legacy_guard.tpl",
+            "appendAfter": "{/if}"
+          }
+        ]
+      }
+    ],
     "front": [
       {
         "file": "product.tpl",
