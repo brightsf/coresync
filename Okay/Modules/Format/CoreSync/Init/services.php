@@ -6,7 +6,6 @@ use Aura\Sql\ExtendedPdo;
 use Okay\Core\Config;
 use Okay\Core\Design;
 use Okay\Core\Modules\Modules;
-use Okay\Core\ServiceLocator;
 use Okay\Entities\FeaturesEntity;
 use Okay\Entities\FeaturesValuesEntity;
 use Okay\Core\EntityFactory;
@@ -76,12 +75,8 @@ use Okay\Modules\Format\CoreSync\Core\Update\TarSafeExtractor;
 use Okay\Modules\Format\CoreSync\Core\Update\Updater;
 use Psr\Log\LoggerInterface;
 
-$useOkay421Adapter = false;
-if (class_exists(Okay421CategoryFeatureAdapter::class)) {
-    $locator = ServiceLocator::getInstance();
-    $useOkay421Adapter = $locator->hasService(Config::class)
-        && (string) $locator->getService(Config::class)->version === '4.2.1';
-}
+$useOkay421Adapter = class_exists(Okay421CategoryFeatureAdapter::class)
+    && ((new \ReflectionClass(Config::class))->getDefaultProperties()['version'] ?? null) === '4.2.1';
 
 return [
     CategoryFeatureSettingsStore::class => [

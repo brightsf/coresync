@@ -52,6 +52,21 @@ class FilterSeoReport
         $this->issues[] = ['file' => $file, 'external_id' => $externalId, 'code' => $code, 'ref' => $ref];
     }
 
+    public function hasFailures(): bool
+    {
+        if ($this->counters[self::FILE_LANDINGS]['failed'] > 0 || $this->counters[self::FILE_META]['failed'] > 0) {
+            return true;
+        }
+        foreach ($this->issues as $issue) {
+            if ($issue['code'] === 'write_failed'
+                || ($issue['external_id'] === null && $issue['code'] === FilterSeoRowValidator::CODE_INVALID_ROW)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /** @return array<string, mixed> значение stats.filter_seo */
     public function toArray(): array
     {

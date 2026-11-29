@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Modules\Format\CoreSync;
 
+use Okay\Core\Config;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
 use Okay\Core\Modules\Modules;
@@ -120,21 +121,28 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertSame(2, $store->writes);
     }
 
-    public function testInvalidReferenceAndCancelledApplyKeepPreviousGeneration(): void
+    public function testInvalidReferenceKeepsProjectionWhileCatalogPricesStocksAndAbsentApply(): void
     {
         [$env, $resolver, $store] = $this->environment();
         $initial = $this->full(['12' => []]);
+        $initial['files'][] = $this->catalog([1, 2, 3, 4, 5], '1000.00', 4);
         self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $initial)[0]);
         $before = $resolver->active();
         $next = $this->full(['12' => [['feature_external_id' => '999', 'position' => 0,
             'show_in_filter' => true, 'show_in_preview' => false]]]);
         $next['snapshot_version']++;
-        try {
-            $this->runApply($env, $next);
-            self::fail('The absent feature did not stop the new projection');
-        } catch (ManifestException $e) {
-            self::assertStringContainsString('feature in category settings', $e->getMessage());
-        }
+        $next['files'][] = $this->catalog([1, 2, 3, 4], '1125.00', 8);
+        $next['absent_policy'] = 'out_of_stock';
+        [$status, $stats] = $this->runApply($env, $next);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertStringContainsString('feature in category settings', $stats->toArray()['category_feature_settings']['warning']);
+        self::assertSame(Contract::STATUS_HELD, $stats->toArray()['category_feature_settings']['status']);
+        self::assertSame(1, $stats->deactivated);
+        $retained = $env->map->findOne(['entity_type' => 'variant', 'external_id' => '1'])->local_id;
+        $absent = $env->map->findOne(['entity_type' => 'variant', 'external_id' => '5'])->local_id;
+        self::assertSame('1125.00', (string) $env->var->rows[$retained]['price']);
+        self::assertSame(8, $env->var->rows[$retained]['stock']);
+        self::assertSame(0, $env->var->rows[$absent]['stock']);
         self::assertSame($before, $resolver->active());
         self::assertSame(1, $store->writes);
         self::assertSame(Contract::STATUS_CANCELLED, $this->runApplyWithCancel($env, $next, static function (): bool {
@@ -200,6 +208,7 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $categoryId = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
         $featureId = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
         $seo = $this->createMock(FilterSeoApplier::class);
+        $seo->method('hasFailures')->willReturn(true);
         $seo->expects(self::once())->method('apply')->willReturnCallback(static function () use ($site, $categoryId, $featureId): array {
             self::assertTrue($site->featureFilterable($featureId, $categoryId));
             $report = new FilterSeoReport();
@@ -214,15 +223,106 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             'show_in_filter' => true, 'show_in_preview' => false]]]);
         $next['snapshot_version']++;
         $next['filter_seo'] = ['version' => '1.0.0'];
-        try {
-            $this->runApply($env, $next);
-            self::fail('A dependent SEO failure should stop publication');
-        } catch (ManifestException $e) {
-            self::assertStringContainsString('filter_seo failed', $e->getMessage());
-        }
+        [$status, $stats] = $this->runApply($env, $next);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertSame(1, $stats->filterSeo['landings']['failed']);
+        self::assertStringContainsString('filter_seo failed', $stats->toArray()['category_feature_settings']['warning']);
         self::assertFalse($site->featureFilterable($featureId, $categoryId));
         self::assertSame($published, $resolver->active());
         self::assertSame(1, $store->writes);
+    }
+
+    public function testSeoWriteFailureBeyondReportDisplayLimitIsStillDetected(): void
+    {
+        $report = new FilterSeoReport();
+        for ($i = 1; $i <= FilterSeoReport::MAX_ISSUES; $i++) {
+            $report->issue('landings', (string) $i, 'released');
+        }
+        $report->issue('landings', '501', 'write_failed');
+        self::assertNotContains('write_failed', array_column($report->toArray()['issues'], 'code'));
+        self::assertTrue($report->hasFailures());
+    }
+
+    public function testFullRemovesLandingAndFacetTogether(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        $initial = $this->full(['12' => [['feature_external_id' => '45', 'position' => 0,
+            'show_in_filter' => true, 'show_in_preview' => false]]]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $initial)[0]);
+        $category = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
+        $feature = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
+        $pages = new class {
+            public $visible = [];
+
+            public function find(array $filter): array
+            {
+                return $this->visible;
+            }
+
+            public function bindFeatures(array $pages): array
+            {
+                return $pages;
+            }
+        };
+        $pages->visible = [(object) ['id' => 71, 'features' => [(object) ['feature_id' => $feature]]]];
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->willReturn($pages);
+        $modules = $this->createMock(Modules::class);
+        $modules->method('isActiveModule')->with('Format', 'SeoFilter')->willReturn(true);
+        $site = new FilterSeoSiteReader($factory, $this->createMock(ProductContentLanguageCatalog::class), $resolver, $modules);
+        $seo = $this->createMock(FilterSeoApplier::class);
+        $seo->expects(self::once())->method('apply')->willReturnCallback(static function (array $manifest) use ($resolver, $category, $pages): array {
+            self::assertSame([], $resolver->forFilterSeo($category));
+            self::assertNotEmpty($resolver->forCategory($category));
+            self::assertSame(0, array_column($manifest['files'], 'rows', 'name')['filter-landings.ndjson.gz']);
+            $pages->visible = [];
+            $report = new FilterSeoReport();
+            $report->add('landings', 'deleted');
+
+            return $report->toArray();
+        });
+        foreach (['filterSeoApplier' => $seo, 'categoryFeatureSite' => $site] as $name => $value) {
+            $field = new \ReflectionProperty($env->applier, $name);
+            $field->setAccessible(true);
+            $field->setValue($env->applier, $value);
+        }
+        $next = $this->full(['12' => []]);
+        $next['snapshot_version']++;
+        $next['filter_seo'] = ['version' => '1.0.0'];
+        $next['files'][] = $this->writeArchive('filter-landings.ndjson.gz', []);
+        $next['files'][] = $this->writeArchive('filter-meta.ndjson.gz', []);
+        [$status, $stats] = $this->runApply($env, $next);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertSame(1, $stats->filterSeo['landings']['deleted']);
+        self::assertSame([], $resolver->forCategory($category));
+        self::assertSame(2, $store->writes);
+    }
+
+    public function testOkay421SeoUsesNativeCategoryFacetWithoutCapabilityAndKeepsAvailability(): void
+    {
+        [, $resolver] = $this->environment();
+        $config = $this->createMock(Config::class);
+        $config->version = '4.2.1';
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->with('format__filter_available_feature')->willReturn(81);
+        $features = $this->createMock(FeaturesEntity::class);
+        $features->expects(self::never())->method('findOne');
+        $features->expects(self::exactly(3))->method('find')->willReturnCallback(static function (array $filter): array {
+            self::assertSame(['id', 'category_id', 'in_filter', 'visible'], array_keys($filter));
+            self::assertSame(1, $filter['in_filter']);
+            self::assertSame(1, $filter['visible']);
+
+            return $filter['category_id'] === 10 ? [(object) ['id' => $filter['id']]] : [];
+        });
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->with(FeaturesEntity::class)->willReturn($features);
+        $site = new FilterSeoSiteReader($factory, $this->createMock(ProductContentLanguageCatalog::class), $resolver,
+            null, $config, $settings);
+        self::assertTrue($site->featureFilterable(80, 10));
+        self::assertFalse($site->featureFilterable(80, 11));
+        $resolver->publish(1, [10 => []]);
+        self::assertFalse($site->featureFilterable(80, 10));
+        self::assertTrue($site->featureFilterable(81, 10));
     }
 
     public function testPublishedLandingBlocksRemovalOfItsFacet(): void
@@ -387,6 +487,35 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $files[1] = $this->writeArchive('features.ndjson.gz', [json_encode($feature, JSON_UNESCAPED_UNICODE)]);
 
         return array_replace($base, $package, ['channel_code' => 'site-a', 'snapshot_version' => 2, 'files' => $files]);
+    }
+
+    private function catalog(array $ids, string $price, int $stock): array
+    {
+        $fixture = file_get_contents(__DIR__ . '/fixtures/golden-variant-old-price/full/products-0001.ndjson.gz');
+        $row = json_decode(explode("\n", gzdecode($fixture))[0], true);
+        $lines = [];
+        foreach ($ids as $id) {
+            $variant = $row['data']['variants'][0];
+            unset($variant['old_price']);
+            $variant['external_id'] = (string) $id;
+            $variant['source_identity']['instance'] = 'i18n-fixture';
+            $variant['source_identity']['id'] = (string) (100 + $id);
+            $variant['sku'] = 'SKU-' . $id;
+            $variant['price']['amount'] = $price;
+            $variant['stock'] = $stock;
+            $data = $row['data'];
+            $data['brand_external_id'] = null;
+            $data['categories']['primary'] = '12';
+            $data['source_identity']['instance'] = 'i18n-fixture';
+            $data['source_identity']['id'] = (string) (200 + $id);
+            $data['slug'] = 'catalog-product-' . $id;
+            $data['variants'] = [$variant];
+            $data['translations'][] = array_replace($data['translations'][0], ['language' => 'uk']);
+            $lines[] = json_encode(['external_id' => (string) $id,
+                'hash' => FilterSeoRowValidator::canonicalHash($data), 'data' => $data]);
+        }
+
+        return $this->writeArchive('products-0001.ndjson.gz', $lines);
     }
 
     private function writeArchive(string $name, array $lines): array

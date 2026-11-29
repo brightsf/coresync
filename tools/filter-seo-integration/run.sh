@@ -10,10 +10,17 @@
 # Тяжёлая команда: на общем dev-сервере запускать через
 #   bash /Users/formatiai/b2bCRM/docs/stages/exec/heavy-run.sh planner-N bash tools/filter-seo-integration/run.sh
 #
+# Аргумент category-feature-settings-store запускает тест поколений CoreSync на той же одноразовой БД.
 # Переменные: FILTER_SEO_OKAY_ROOT (хост 4.5.2), FILTER_SEO_SEOFILTER_ROOT (seofilter-canon),
 # FILTER_SEO_PHP74_IMAGE, FILTER_SEO_MYSQL_IMAGE.
 
 set -euo pipefail
+
+case "${1:-filter-seo}" in
+  filter-seo) test_name=FilterSeoExchangeApiIntegration ;;
+  category-feature-settings-store) test_name=CategoryFeatureSettingsStoreIntegration ;;
+  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store]' >&2; exit 2 ;;
+esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
@@ -57,7 +64,7 @@ docker run -d --name "$db" --network "$network" --network-alias seofilter-db \
   --env MYSQL_USER=seofilter \
   --env MYSQL_PASSWORD=seofilter-suite \
   "$mysql_image" --default-authentication-plugin=mysql_native_password \
-  --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
+  --skip-log-bin --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
 
 ready=0
 for _ in $(seq 1 90); do
@@ -70,7 +77,7 @@ for _ in $(seq 1 90); do
 done
 [ "$ready" -eq 1 ] || { docker logs --tail 30 "$db" >&2 || true; fail "MySQL did not become ready"; }
 
-test_file=/cs/tests/Modules/Format/CoreSync/Integration/FilterSeoExchangeApiIntegration.php
+test_file=/cs/tests/Modules/Format/CoreSync/Integration/$test_name.php
 set +e
 docker run --rm --network "$network" \
   --env PHPRC=/suite/tools/suite/php.ini \
