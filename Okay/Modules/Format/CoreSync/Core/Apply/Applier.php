@@ -5230,6 +5230,8 @@ class Applier
             }
         }
         $released = $this->rekeyVanishedImages($productId, $vanished, $installed, $stats);
+        $mainImageId = $vanished !== [] ? (int) ($this->productsEntity->get($productId)->main_image_id ?? 0) : 0;
+        $removedMain = false;
 
         foreach ($vanished as $rowObj) {
             $imageId = !empty($rowObj->image_id) ? (int) $rowObj->image_id : 0;
@@ -5241,8 +5243,12 @@ class Applier
             }
             if ($imageId > 0 && !isset($released[$imageId])) {
                 $this->imagesEntity->delete($imageId);
+                $removedMain = $removedMain || $imageId === $mainImageId;
             }
             $this->coresyncImagesEntity->delete((int) $rowObj->id);
+        }
+        if ($removedMain) {
+            $this->assignMainImage($productId, true);
         }
 
         // imagesPending — товар с ещё не зеркалированными (не done) картинками.
@@ -5951,22 +5957,27 @@ class Applier
         $stats->categoryImagesFailed++;
     }
 
-    /**
-     * main_image = скачанная (done) картинка с минимальным sort.
-     */
-    private function assignMainImage(int $productId): void
+    /** After removal, repair the pointer even if there is no surviving installed image. */
+    private function assignMainImage(int $productId, bool $afterRemoval = false): void
     {
         $best = null;
         foreach ($this->coresyncImagesEntity->find(['product_local_id' => $productId]) as $imgRow) {
             if ((string) $imgRow->state !== Contract::IMAGE_STATE_DONE || empty($imgRow->image_id)) {
                 continue;
             }
-            if ($best === null || (int) $imgRow->sort < (int) $best->sort) {
+            if ($afterRemoval) {
+                $image = $this->imagesEntity->get((int) $imgRow->image_id);
+                if (!is_object($image) || (int) $image->product_id !== $productId) {
+                    continue;
+                }
+            }
+            if ($best === null || (int) $imgRow->sort < (int) $best->sort
+                || ($afterRemoval && (int) $imgRow->sort === (int) $best->sort && (int) $imgRow->id < (int) $best->id)) {
                 $best = $imgRow;
             }
         }
-        if ($best !== null) {
-            $this->productsEntity->update($productId, ['main_image_id' => (int) $best->image_id]);
+        if ($best !== null || $afterRemoval) {
+            $this->productsEntity->update($productId, ['main_image_id' => $best !== null ? (int) $best->image_id : null]);
         }
     }
 

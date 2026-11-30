@@ -106,6 +106,7 @@ class Init extends AbstractInit
         /** @var EntityFactory $entityFactory */
         $entityFactory = ServiceLocator::getInstance()->getService(EntityFactory::class);
         (new VariantMapBackfill($entityFactory))->run();
+        $this->update_1_10_3();
     }
 
     /**
@@ -532,6 +533,27 @@ class Init extends AbstractInit
     public function update_1_10_0(): void
     {
         $this->installCategoryFeatureSettings();
+    }
+
+    public function update_1_10_3(): void
+    {
+        // Match the deletion repair: a surviving done frame of the same product, then NULL.
+        $this->installSchemaMigration()->execute(
+            "UPDATE __products AS p
+             SET main_image_id = (
+                 SELECT durable.image_id
+                 FROM __format__coresync_images AS durable
+                 INNER JOIN __images AS image ON image.id = durable.image_id
+                 WHERE durable.product_local_id = p.id AND image.product_id = p.id
+                   AND durable.state = '" . Contract::IMAGE_STATE_DONE . "'
+                 ORDER BY durable.sort, durable.id
+                 LIMIT 1
+             )
+             WHERE p.main_image_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM __format__coresync_map AS m WHERE m.entity_type = 'product' AND m.local_id = p.id)
+               AND NOT EXISTS (SELECT 1 FROM __images AS current_image
+                               WHERE current_image.id = p.main_image_id AND current_image.product_id = p.id)"
+        );
     }
 
     public function installCategoryFeatureSettings(): void

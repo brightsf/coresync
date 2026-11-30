@@ -261,6 +261,57 @@ class GalleryContentAdoptionTest extends TestCase
         ];
     }
 
+    /** @dataProvider mainImageRemovalCases */
+    public function testRemovingMainImageRepairsPointerWithoutNewDownloads(bool $keepFrames): void
+    {
+        $env = $this->buildEnv();
+        $product = $this->seedBoundProduct($env, '1', 'phone');
+        $primary = $this->image('https://cdn/a.jpg', 'hashA', 0);
+        $second = $this->image('https://cdn/b.jpg', 'hashB', 2);
+        $third = $this->image('https://cdn/c.jpg', 'hashC', 4);
+        $variants = [$this->variant('v1', 'SKU-A', '10.00', 1)];
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'phone', 'before', $variants, $keepFrames ? [$primary, $third, $second] : [$primary]),
+        ]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $this->productsManifest())[0]);
+        $images = $this->durableByUrlHash($env);
+        $oldMain = (int) $images[str_pad('hashA', 64, '0')]['image_id'];
+        $expected = $keepFrames ? (int) $images[str_pad('hashB', 64, '0')]['image_id'] : null;
+        self::assertSame($oldMain, $env->prod->rows[$product]['main_image_id']);
+        $downloaded = $env->downloader->requested;
+
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'phone', 'after', $variants, $keepFrames ? [$third, $second] : []),
+        ]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $this->productsManifest())[0]);
+        self::assertArrayNotHasKey($oldMain, $env->img->rows);
+        self::assertSame($downloaded, $env->downloader->requested);
+        self::assertSame($expected, $env->prod->rows[$product]['main_image_id']);
+    }
+
+    public function mainImageRemovalCases(): array
+    {
+        return ['remaining frames' => [true], 'only frame' => [false]];
+    }
+
+    public function testNoRemovalKeepsMainChoiceAndApplyReportBytes(): void
+    {
+        $env = $this->buildEnv();
+        $product = $this->seedBoundProduct($env, '1', 'phone');
+        $images = [$this->image('https://cdn/a.jpg', 'hashA', 0), $this->image('https://cdn/b.jpg', 'hashB', 2)];
+        $variants = [$this->variant('v1', 'SKU-A', '10.00', 1)];
+        $this->gz('products-0001.ndjson.gz', [$this->productLine('1', 'phone', 'before', $variants, $images)]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $this->productsManifest())[0]);
+        $chosen = (int) $this->durableByUrlHash($env)[str_pad('hashB', 64, '0')]['image_id'];
+        $env->prod->rows[$product]['main_image_id'] = $chosen;
+        $this->gz('products-0001.ndjson.gz', [$this->productLine('1', 'phone', 'same-images', $variants, $images)]);
+        [$status, $stats] = $this->runApply($env, $this->productsManifest());
+        self::assertSame([], $env->img->deleteCalls);
+        self::assertSame($chosen, $env->prod->rows[$product]['main_image_id']);
+        // SHA-256 от тех же байтов apply-report на okay-v1.10.2.
+        self::assertSame('36f4653cbfc6428dff3625a16351b09723a468ef29d3d2d72305bcd6ffc151fd', hash('sha256', (string) json_encode([$status, $stats->toArray()])));
+    }
+
     public function testFullyAdoptedProductKeepsClientChosenMainImage(): void
     {
         $root = $this->initGalleryRoot();
