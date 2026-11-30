@@ -550,9 +550,9 @@ class Init extends AbstractInit
                  LIMIT 1
              )
              WHERE p.main_image_id IS NOT NULL
-               AND EXISTS (SELECT 1 FROM __format__coresync_map AS m WHERE m.entity_type = 'product' AND m.local_id = p.id)
                AND NOT EXISTS (SELECT 1 FROM __images AS current_image
-                               WHERE current_image.id = p.main_image_id AND current_image.product_id = p.id)"
+                               WHERE current_image.id = p.main_image_id AND current_image.product_id = p.id)
+               AND EXISTS (SELECT 1 FROM __format__coresync_map AS m WHERE m.entity_type = 'product' AND m.local_id = p.id)"
         );
     }
 
