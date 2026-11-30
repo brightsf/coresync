@@ -89,8 +89,8 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
     }
 
-    /** Свойства ядра 101 и 102 сведены в местное 7 после применения: настоящий API принимает feature_merged. */
-    public function testMergedFeaturesDisableOwnRecordsWithFeatureMergedReason(): void
+    /** Свойства ядра 101 и 102 сведены в местное 7 после применения: прежняя посадочная сохраняется, мета выключается. */
+    public function testMergedFeaturesKeepOwnLandingAndDisableMeta(): void
     {
         $map = $this->seedMap();
         $applier = $this->applier();
@@ -98,6 +98,8 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $conditions = 'SELECT feature_id,feature_value_id FROM ok_format__seo_pages_features f'
             . " JOIN ok_format__seo_pages p ON p.id=f.page_id WHERE p.external_id='43' ORDER BY feature_id";
         $before = $this->rows($conditions);
+        $landingId = (int) $map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '43'])->local_id;
+        $landing = $this->api()->getLanding($landingId);
         foreach ($map->rows as $id => $row) {
             if ($row['entity_type'] === 'feature' && $row['external_id'] === '102') {
                 $map->rows[$id]['local_id'] = 7;
@@ -106,15 +108,41 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
 
         $block = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
 
-        $this->assertSame(1, $block['landings']['disabled']);
+        $this->assertSame(0, $block['landings']['disabled']);
+        $this->assertSame(2, $block['landings']['skipped']);
         $this->assertSame(1, $block['meta']['disabled']);
         $this->assertContains(['file' => 'landings', 'external_id' => '43', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
         $this->assertContains(['file' => 'meta', 'external_id' => '10', 'code' => 'unmapped_feature', 'ref' => '101+102'], $block['issues']);
-        $this->assertSame([['visible' => '0', 'disabled_reason' => 'feature_merged']],
-            $this->rows("SELECT visible,disabled_reason FROM ok_format__seo_pages WHERE external_id='43'"));
+        $this->assertSame($landing, $this->api()->getLanding($landingId));
         $this->assertSame([['enabled' => '0', 'disabled_reason' => 'feature_merged', 'feature_id' => '7', 'second_feature_id' => '8']],
             $this->rows("SELECT enabled,disabled_reason,feature_id,second_feature_id FROM ok_format__seo_meta WHERE external_id='10'"));
         $this->assertSame($before, $this->rows($conditions), 'условия не перезаписаны');
+    }
+
+    public function testNonfilterableFeatureKeepsPublishedLandingOnMysql(): void
+    {
+        $map = $this->seedMap();
+        $site = new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]);
+        $applier = $this->applier($site);
+        $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+        $id = (int) $map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '42'])->local_id;
+        $before = $this->api()->getLanding($id);
+        $this->assertTrue($before['visible']);
+        $this->assertSame([['feature_id' => 8, 'value_ids' => [50, 51]]], $before['conditions']);
+        $site->notFilterable[8] = true;
+
+        $report = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+
+        $this->assertSame(3, $report['landings']['skipped']);
+        $this->assertSame(0, $report['landings']['disabled']);
+        $this->assertSame($before, $this->api()->getLanding($id));
+        $this->assertContains(['file' => 'landings', 'external_id' => '42', 'code' => 'feature_not_filterable',
+            'ref' => '102'], $report['issues']);
+        $this->assertSame('', $map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '42'])->applied_hash);
+        unset($site->notFilterable[8]);
+        $retry = $applier->apply($this->stage('full'), $this->staging, new MapGateway($map));
+        $this->assertSame(2, $retry['landings']['updated']);
+        $this->assertTrue($this->api()->getLanding($id)['visible']);
     }
 
     public function testAdoptionMapFailuresBeforeAndAfterRealLandingWrite(): void
@@ -197,7 +225,7 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         return $map;
     }
 
-    private function applier(): FilterSeoApplier
+    private function applier(?FilterSeoSiteReader $site = null): FilterSeoApplier
     {
         $capability = new FilterSeoCapability(
             static function (): bool { return true; },
@@ -205,7 +233,7 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
             null
         );
         $this->assertTrue($capability->declared(), 'реальный API: версия 1 и schemaReady');
-        return new FilterSeoApplier($capability, new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]));
+        return new FilterSeoApplier($capability, $site ?? new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]));
     }
 
     private function stageOnlyManualAdoption(): array

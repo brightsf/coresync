@@ -408,9 +408,10 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertStringContainsString('landing ' . $manualId, $stats->categoryFeatureSettings['warning']);
         self::assertTrue($api->getLanding($manualId)['visible']);
         self::assertTrue($api->landingByExternal('41')['visible']);
-        self::assertFalse($api->landingByExternal('42')['visible']);
-        self::assertSame('feature_not_filterable', $api->landingByExternal('42')['disabled_reason']);
-        self::assertSame(1, $stats->filterSeo['landings']['disabled']);
+        self::assertTrue($api->landingByExternal('42')['visible']);
+        self::assertNull($api->landingByExternal('42')['disabled_reason']);
+        self::assertSame(0, $stats->filterSeo['landings']['disabled']);
+        self::assertSame(1, $stats->filterSeo['landings']['skipped']);
         self::assertSame('42', $api->getLanding($adopted)['external_id']);
         self::assertNull($api->getLanding($released)['external_id']);
         self::assertSame(['adopted:42', 'released:43'], array_values(array_map(static function (array $issue): string {

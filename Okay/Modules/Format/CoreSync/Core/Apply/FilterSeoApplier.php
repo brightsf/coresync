@@ -195,14 +195,28 @@ class FilterSeoApplier
         }
     }
 
-    /** @param array<string, array{category: int, key: string, slug: string}> $landingSets */
+    /** @param array<string, array{category: int, key: string, slug: string, retained?: true}> $landingSets */
     private function reportExactSetAmbiguities(array $landingSets): void
     {
+        $visibleCounts = [];
+        $retainedCounts = [];
+        foreach ($landingSets as $landing) {
+            $category = $landing['category'];
+            $key = $landing['key'];
+            $visibleCounts[$category][$key] = ($visibleCounts[$category][$key] ?? 0) + 1;
+            if (!empty($landing['retained'])) {
+                $retainedCounts[$category][$key] = ($retainedCounts[$category][$key] ?? 0) + 1;
+            }
+        }
+
         $manualSets = [];
         foreach ($landingSets as $id => $landing) {
             $category = $landing['category'];
+            $key = $landing['key'];
             $manualSets[$category] = $manualSets[$category] ?? $this->site->visibleManualLandingSets($category);
-            if (isset($manualSets[$category][$landing['key']])) {
+            // Keeping a published landing can overlap another row's current, resolved set.
+            $exchangeCollision = $visibleCounts[$category][$key] > 1 && isset($retainedCounts[$category][$key]);
+            if (isset($manualSets[$category][$key]) || $exchangeCollision) {
                 $this->report->issue(FilterSeoReport::FILE_LANDINGS, (string) $id, 'exact_set_ambiguous', $landing['slug']);
             }
         }
@@ -230,7 +244,7 @@ class FilterSeoApplier
     /**
      * @param array<string, mixed> $line
      * @param mixed $native
-     * @param array{category: int, key: string, slug: string}|null $visibleSet
+     * @param array{category: int, key: string, slug: string, retained?: true}|null $visibleSet
      * @return string счётчик исхода строки
      */
     private function applyLanding(array $line, $native, ?array &$visibleSet): string
@@ -291,14 +305,11 @@ class FilterSeoApplier
             foreach ($merged as $ref) {
                 $this->report->issue($kind, $externalId, 'unmapped_feature', $ref);
             }
-            if ($own === null) {
-                return 'skipped';
+            if ($own !== null) {
+                $visibleSet = $this->retainLanding($mapRow, $mapped);
             }
-            // Своя запись выключается без перезаписи условий; отпечаток стирается для повтора.
-            $this->api->setLandingVisibility($own, false, $unmapped[0][0] ?? self::REASON_FEATURE_MERGED);
-            $this->map->recordUpdateChecked($mapRow, $own, '', $mapRow->image_state ?? null);
 
-            return 'disabled';
+            return 'skipped';
         }
 
         // Адрес: ручная страница побеждает, кроме явного перенятия; страница в истории чужой — тоже занята.
@@ -335,11 +346,22 @@ class FilterSeoApplier
             $siteReason = self::REASON_SLUG_TAKEN_BY_CATEGORY;
             $this->report->issue($kind, $externalId, 'slug_taken_by_category', $slug);
         }
+        $notFilterable = false;
         foreach ($conditions as $condition) {
             if (!$this->site->featureFilterable($condition['feature_id'], $categoryId)) {
-                $siteReason = $siteReason ?? self::REASON_FEATURE_NOT_FILTERABLE;
+                $notFilterable = true;
                 $this->report->issue($kind, $externalId, 'feature_not_filterable', $condition['external']);
             }
+        }
+        if ($notFilterable && !$categoryTaken) {
+            if ($own !== null) {
+                $saved = (int) ($mapped['id'] ?? 0) === $own ? $mapped : $this->api->getLanding($own);
+                if ($saved !== null) {
+                    $visibleSet = $this->retainLanding($mapRow, $saved);
+                }
+            }
+
+            return 'skipped';
         }
 
         // История адресов: занятый категорией или чужой страницей адрес пропускается.
@@ -423,6 +445,29 @@ class FilterSeoApplier
             $mapRow !== null && $own !== null && (int) $mapRow->local_id === $own ? ($mapRow->image_state ?? null) : null);
 
         return $outcome ?? ($mapRow !== null && $own !== null && (int) $mapRow->local_id === $own ? 'updated' : 'created');
+    }
+
+    /**
+     * @return array{category: int, key: string, slug: string, retained: true}|null
+     */
+    private function retainLanding(?object $mapRow, array $saved): ?array
+    {
+        if ($mapRow !== null) {
+            $this->map->recordUpdateChecked($mapRow, (int) $saved['id'], '', $mapRow->image_state ?? null);
+        }
+        // Ranges cannot be represented by the discrete exact-set key.
+        if (empty($saved['visible']) || !empty($saved['ranges'])) {
+            return null;
+        }
+
+        return [
+            'category' => (int) $saved['category_id'],
+            'key' => FilterSeoSiteReader::landingSetKey(
+                (int) $saved['brand_id'], array_column($saved['conditions'], 'value_ids', 'feature_id')
+            ),
+            'slug' => (string) $saved['url'],
+            'retained' => true,
+        ];
     }
 
     // ---------------------------------------------------------------- мета пересечения

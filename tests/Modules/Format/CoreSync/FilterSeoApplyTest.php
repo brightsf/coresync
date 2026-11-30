@@ -532,8 +532,8 @@ class FilterSeoApplyTest extends TestCase
 
     // ---------------------------------------------------------------- сопоставление и конфликты
 
-    /** Своя запись с потерянной ссылкой: выключается без перезаписи, хэш стирается, повтор пробует снова. */
-    public function testUnmappedReferenceDisablesOwnLandingAndRetries(): void
+    /** Своя запись с потерянной ссылкой сохраняется, хэш стирается для повтора. */
+    public function testUnmappedReferenceKeepsOwnLandingAndRetries(): void
     {
         $env = $this->env();
         $this->stage('full');
@@ -545,9 +545,9 @@ class FilterSeoApplyTest extends TestCase
 
         $block = $stats->toArray()['filter_seo'];
         $after = $this->api->landingByExternal('41');
-        $this->assertSame(1, $block['landings']['disabled']);
-        $this->assertFalse($after['visible']);
-        $this->assertSame($before['conditions'], $after['conditions'], 'условия не тронуты');
+        $this->assertSame(0, $block['landings']['disabled']);
+        $this->assertSame(2, $block['landings']['skipped'], '41 и 45');
+        $this->assertSame($before, $after);
         $this->assertContains(['file' => 'landings', 'external_id' => '41', 'code' => 'unmapped_value', 'ref' => '101:9011'], $block['issues']);
         $this->assertSame('', (string) $env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '41'])->applied_hash);
 
@@ -614,31 +614,37 @@ class FilterSeoApplyTest extends TestCase
     }
 
     /**
-     * Сведение после применения, значения сошлись в одно местное: своя посадочная и мета выключаются
-     * с feature_merged без перезаписи, хэш стёрт; повтор снова disabled без сохранения; смена плана
-     * возвращает запись.
+     * Сведение после применения сохраняет посадочную и выключает мета. Оба отпечатка
+     * стираются для повтора после исправления плана.
      */
-    public function testMergedFeaturesDisableAppliedRecordsWithoutRewriteAndRecoverOnPlanChange(): void
+    public function testMergedFeaturesKeepAppliedLandingAndRecoverOnPlanChange(): void
     {
         $env = $this->env();
         $this->stage('full');
-        $this->runApply($env, $this->manifest('full'));
+        $manifest = $this->manifestWithEdits([
+            Contract::FILTER_SEO_LANDINGS_FILE => ['43' => static function (array $data): array {
+                $data['enabled'] = true;
+                $data['disabled_reason'] = null;
+                return $data;
+            }],
+        ]);
+        $this->runApply($env, $manifest);
         $landing = $this->api->landingByExternal('43');
+        $this->assertTrue($landing['visible']);
         $meta = $this->api->metaByExternal('10');
         $feature102 = $this->localId($env, 'feature', '102');
         $value9021 = $this->localId($env, 'feature_value', '102:9021');
         $this->remap($env, 'feature', '102', $this->localId($env, 'feature', '101'));
         $this->remap($env, 'feature_value', '102:9021', $this->localId($env, 'feature_value', '101:9012'));
 
-        [, $stats] = $this->runApply($env, $this->manifest('full'));
+        [, $stats] = $this->runApply($env, $manifest);
 
         $block = $stats->toArray()['filter_seo'];
         $after = $this->api->landingByExternal('43');
-        $this->assertSame(1, $block['landings']['disabled']);
+        $this->assertSame(0, $block['landings']['disabled']);
+        $this->assertSame(2, $block['landings']['skipped'], '43 и 45');
         $this->assertSame(1, $block['meta']['disabled']);
-        $this->assertFalse($after['visible']);
-        $this->assertSame('feature_merged', $after['disabled_reason']);
-        $this->assertSame($landing['conditions'], $after['conditions'], 'условия не тронуты');
+        $this->assertSame($landing, $after);
         $metaAfter = $this->api->metaByExternal('10');
         $this->assertFalse($metaAfter['enabled']);
         $this->assertSame('feature_merged', $metaAfter['disabled_reason']);
@@ -649,8 +655,8 @@ class FilterSeoApplyTest extends TestCase
         $this->assertSame('', (string) $env->map->findOne(['entity_type' => 'filter_meta', 'external_id' => '10'])->applied_hash);
 
         $writes = count($this->api->writes);
-        [, $repeat] = $this->runApply($env, $this->manifest('full'));
-        $this->assertSame(1, $repeat->toArray()['filter_seo']['landings']['disabled']);
+        [, $repeat] = $this->runApply($env, $manifest);
+        $this->assertSame(2, $repeat->toArray()['filter_seo']['landings']['skipped']);
         $this->assertSame(1, $repeat->toArray()['filter_seo']['meta']['disabled']);
         $saves = array_slice($this->api->writes, $writes);
         $this->assertNotContains('saveLanding:' . $landing['id'], $saves);
@@ -659,8 +665,8 @@ class FilterSeoApplyTest extends TestCase
 
         $this->remap($env, 'feature', '102', $feature102);
         $this->remap($env, 'feature_value', '102:9021', $value9021);
-        [, $recovered] = $this->runApply($env, $this->manifest('full'));
-        $this->assertSame(0, $recovered->toArray()['filter_seo']['landings']['disabled']);
+        [, $recovered] = $this->runApply($env, $manifest);
+        $this->assertGreaterThanOrEqual(1, $recovered->toArray()['filter_seo']['landings']['updated']);
         $this->assertSame($landing, $this->api->landingByExternal('43'));
         $this->assertTrue($this->api->metaByExternal('10')['enabled']);
     }
@@ -699,21 +705,91 @@ class FilterSeoApplyTest extends TestCase
         $this->assertSame(0, $stats->toArray()['filter_seo']['meta']['failed']);
     }
 
-    public function testFeatureNotFilterableWritesLandingDisabled(): void
+    public function testFeatureNotFilterableKeepsOwnLandingAndRetries(): void
     {
         $env = $this->env();
         $this->stage('full');
         $this->runApply($env, $this->manifest('full'));
-        $this->site->notFilterable[$this->localId($env, 'feature', '102')] = true;
+        $before = $this->api->landingByExternal('42');
+        $feature = $this->localId($env, 'feature', '102');
+        $this->site->notFilterable[$feature] = true;
+        $manifest = $this->manifestWithEdits([
+            Contract::FILTER_SEO_LANDINGS_FILE => ['42' => static function (array $data): array {
+                $data['slug'] = 'updated-landing';
+                $data['translations'][0]['name'] = 'Новое название';
+                $data['conditions'][0]['value_external_ids'] = ['9022'];
+                return $data;
+            }],
+        ]);
 
-        [, $stats] = $this->runApply($env, $this->manifest('full'));
+        [, $stats] = $this->runApply($env, $manifest);
 
         $block = $stats->toArray()['filter_seo'];
-        $this->assertSame(2, $block['landings']['disabled'], '42 и 43');
-        $l42 = $this->api->landingByExternal('42');
-        $this->assertFalse($l42['visible']);
-        $this->assertSame('feature_not_filterable', $l42['disabled_reason']);
+        $this->assertSame(0, $block['landings']['disabled']);
+        $this->assertSame(3, $block['landings']['skipped'], '42, 43 и 45');
+        $this->assertSame($before, $this->api->landingByExternal('42'));
+        $this->assertSame('', (string) $env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '42'])->applied_hash);
         $this->assertContains(['file' => 'landings', 'external_id' => '42', 'code' => 'feature_not_filterable', 'ref' => '102'], $block['issues']);
+
+        unset($this->site->notFilterable[$feature]);
+        [, $retry] = $this->runApply($env, $manifest);
+        $this->assertSame(2, $retry->toArray()['filter_seo']['landings']['updated']);
+        $this->assertSame('updated-landing', $this->api->landingByExternal('42')['url']);
+    }
+
+    public function testFeatureNotFilterableSkipsNewLandingAndManualAdoption(): void
+    {
+        $manual = $this->api->seedManualLanding(self::MANUAL_SLUG);
+        $before = $this->api->getLanding($manual);
+        $env = $this->env();
+        $this->site->notFilterable[$this->localId($env, 'feature', '102')] = true;
+        $this->stage('full');
+        $manifest = $this->manifestWithEdits([
+            Contract::FILTER_SEO_LANDINGS_FILE => ['44' => static function (array $data): array {
+                $data['conditions'] = [['feature_external_id' => '102', 'value_external_ids' => ['9021']]];
+                return $data;
+            }],
+        ]);
+
+        [, $stats] = $this->runApply($env, $manifest);
+
+        $block = $stats->toArray()['filter_seo'];
+        $this->assertSame(4, $block['landings']['skipped'], '42–45');
+        $this->assertSame(0, $block['landings']['adopted']);
+        $this->assertNull($this->api->landingByExternal('42'));
+        $this->assertSame($before, $this->api->getLanding($manual));
+        $this->assertEmpty($env->map->findOne(['entity_type' => 'filter_landing', 'external_id' => '44']));
+        $this->assertContains(['file' => 'landings', 'external_id' => '44', 'code' => 'feature_not_filterable', 'ref' => '102'], $block['issues']);
+    }
+
+    public function testExactSetAmbiguityUsesTheRetainedLandingSet(): void
+    {
+        $env = $this->env();
+        $this->stage('full');
+        $this->runApply($env, $this->manifest('full'));
+        $saved = $this->api->landingByExternal('41');
+        $this->remap($env, 'feature_value', '101:9012', $saved['conditions'][0]['value_ids'][0]);
+        $this->removeMap($env, 'feature_value', '101:9011');
+        $manifest = $this->manifestWithEdits([
+            Contract::FILTER_SEO_LANDINGS_FILE => [
+                '41' => static function (array $data): array {
+                    $data['slug'] = 'unused-new-slug';
+                    $data['brand_external_id'] = null;
+                    return $data;
+                },
+                '42' => static function (array $data): array {
+                    $data['brand_external_id'] = '6';
+                    $data['category_external_id'] = '6464';
+                    $data['conditions'] = [['feature_external_id' => '101', 'value_external_ids' => ['9012']]];
+                    return $data;
+                },
+            ],
+        ]);
+        [, $stats] = $this->runApply($env, $manifest);
+        $issues = $stats->toArray()['filter_seo']['issues'];
+        $this->assertSame($saved, $this->api->landingByExternal('41'));
+        $this->assertContains(['file' => 'landings', 'external_id' => '41', 'code' => 'exact_set_ambiguous', 'ref' => $saved['url']], $issues);
+        $this->assertContains(['file' => 'landings', 'external_id' => '42', 'code' => 'exact_set_ambiguous', 'ref' => 'nasosy-75-100-mm'], $issues);
     }
 
     public function testSlugTakenByCategoryWritesLandingDisabled(): void
