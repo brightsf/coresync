@@ -3,13 +3,17 @@
 namespace Okay\Modules\Format\CoreSync\Core\Apply;
 
 use Okay\Core\Config;
+use Okay\Core\Database;
 use Okay\Core\EntityFactory;
 use Okay\Core\Modules\Modules;
+use Okay\Core\QueryFactory;
+use Okay\Core\ServiceLocator;
 use Okay\Core\Settings;
 use Okay\Entities\FeaturesEntity;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
 use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
 use Okay\Modules\Format\SeoFilter\Entities\SeoFilterEntity;
+use Okay\Modules\Format\SeoFilter\Init\Init as SeoFilterInit;
 
 /**
  * Чтения сайта для FilterSeoApplier. Все изменения SeoFilter остаются за его ExchangeApi.
@@ -90,20 +94,50 @@ class FilterSeoSiteReader
             if (!$pages) {
                 continue;
             }
-            foreach ($landings->bindFeatures($pages) as $page) {
-                foreach ($page->features as $condition) {
-                    $featureId = (int) $condition->feature_id;
-                    $availability = $this->localAvailabilityFacet($featureId);
-                    $legacy = $next === null || $old === null || $availability ? $this->nativeFilterable($featureId, $categoryId) : false;
-                    $wasFilterable = $old === null || $availability ? $legacy : $this->policyFilterable($old, $featureId);
-                    $willFilter = $next === null || $availability ? $legacy : $this->policyFilterable($next, $featureId);
-                    if (($wasFilterable || $old === null) && !$willFilter) {
-                        throw new ManifestException('Category feature settings would disable a published SEO landing: category '
-                            . $categoryId . ', feature ' . $featureId . ', landing ' . $page->id);
-                    }
+            $pageIds = array_map('intval', array_column($pages, 'id'));
+            $pageSet = array_fill_keys($pageIds, true);
+            foreach ($this->readLandingConditions($pageIds) as $condition) {
+                $pageId = filter_var($condition->page_id ?? null, FILTER_VALIDATE_INT);
+                if ($pageId === false || !isset($pageSet[$pageId])) {
+                    throw new ManifestException('Unreadable SEO condition for landing ' . implode(', ', $pageIds));
+                }
+                $featureId = filter_var($condition->feature_id ?? null, FILTER_VALIDATE_INT);
+                if ($featureId === false || $featureId <= 0) {
+                    throw new ManifestException('Unreadable SEO condition for landing ' . $pageId);
+                }
+                $availability = $this->localAvailabilityFacet($featureId);
+                $legacy = $next === null || $old === null || $availability ? $this->nativeFilterable($featureId, $categoryId) : false;
+                $wasFilterable = $old === null || $availability ? $legacy : $this->policyFilterable($old, $featureId);
+                $willFilter = $next === null || $availability ? $legacy : $this->policyFilterable($next, $featureId);
+                if (($wasFilterable || $old === null) && !$willFilter) {
+                    throw new ManifestException('Category feature settings would disable a published SEO landing: category '
+                        . $categoryId . ', feature ' . $featureId . ', landing ' . $pageId);
                 }
             }
         }
+    }
+
+    /** Read relations directly: SeoFilter 0.0.1 separates values and ranges when binding a page. */
+    protected function readLandingConditions(array $pageIds): array
+    {
+        $message = 'Cannot read SEO conditions for landing ' . implode(', ', $pageIds);
+        try {
+            $services = ServiceLocator::getInstance();
+            $database = $services->getService(Database::class);
+            $select = $services->getService(QueryFactory::class)->newSelect()
+                ->cols(['page_id', 'feature_id'])
+                ->from(SeoFilterInit::SEO_PAGE_FEATURE_RELATION_TABLE)
+                ->where('page_id IN (:ids)')
+                ->bindValue('ids', $pageIds);
+            // Okay's Query::results() does not check the boolean returned by Database::query().
+            if ($database->query($select)) {
+                return $database->results();
+            }
+        } catch (\Throwable $e) {
+            throw new ManifestException($message, 0, $e);
+        }
+
+        throw new ManifestException($message);
     }
 
     private function isOkay421(): bool

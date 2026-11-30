@@ -286,7 +286,6 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             'show_in_filter' => true, 'show_in_preview' => false]]]);
         self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $initial)[0]);
         $category = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
-        $feature = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
         $pages = new class {
             public $visible = [];
 
@@ -294,13 +293,8 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             {
                 return $this->visible;
             }
-
-            public function bindFeatures(array $pages): array
-            {
-                return $pages;
-            }
         };
-        $pages->visible = [(object) ['id' => 71, 'features' => [(object) ['feature_id' => $feature]]]];
+        $pages->visible = [(object) ['id' => 71]];
         $factory = $this->createMock(EntityFactory::class);
         $factory->method('get')->willReturn($pages);
         $modules = $this->createMock(Modules::class);
@@ -375,7 +369,7 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $modules->method('isActiveModule')->willReturn(true);
         $languages = $this->createMock(ProductContentLanguageCatalog::class);
         $languages->method('localIdsByHrefLang')->willReturn(['ru' => 1, 'uk' => 2]);
-        $site = new FilterSeoSiteReader($factory, $languages, $resolver, $modules);
+        $site = $this->siteReaderWithLandingCondition($factory, $languages, $resolver, $modules, $manualId, $feature);
         $capability = $this->createMock(FilterSeoCapability::class);
         $capability->method('api')->willReturnCallback(static function () use ($api, $env): FakeSeoFilterExchangeApi {
             // The exchange starts after dictionary application. Supply the site's existing option map.
@@ -572,19 +566,21 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             {
                 $this->queries[] = $filter;
 
-                return [(object) ['id' => 71, 'features' => [(object) ['feature_id' => 75]]]];
-            }
-
-            public function bindFeatures(array $pages): array
-            {
-                return $pages;
+                return [(object) ['id' => 71]];
             }
         };
         $factory = $this->createMock(EntityFactory::class);
         $factory->method('get')->willReturn($landings);
         $modules = $this->createMock(Modules::class);
         $modules->method('isActiveModule')->with('Format', 'SeoFilter')->willReturn(true);
-        $site = new FilterSeoSiteReader($factory, $this->createMock(ProductContentLanguageCatalog::class), $resolver, $modules);
+        $site = $this->siteReaderWithLandingCondition(
+            $factory,
+            $this->createMock(ProductContentLanguageCatalog::class),
+            $resolver,
+            $modules,
+            71,
+            75
+        );
         $before = [10 => [['feature_id' => 75, 'show_in_filter' => true]]];
         $site->assertCategoryFeatureTransition($before, $before);
         try {
@@ -594,6 +590,26 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             self::assertStringContainsString('category 10, feature 75, landing 71', $e->getMessage());
         }
         self::assertSame([['category_id' => 10, 'visible' => 1]], $landings->queries);
+    }
+
+    private function siteReaderWithLandingCondition(
+        EntityFactory $factory,
+        ProductContentLanguageCatalog $languages,
+        CategoryFeatureSettingsResolver $resolver,
+        Modules $modules,
+        int $pageId,
+        int $featureId
+    ): FilterSeoSiteReader {
+        $site = $this->getMockBuilder(FilterSeoSiteReader::class)
+            ->setConstructorArgs([$factory, $languages, $resolver, $modules])
+            ->onlyMethods(['readLandingConditions'])
+            ->getMock();
+        $site->method('readLandingConditions')
+            ->with([$pageId])
+            ->willReturn([(object) ['page_id' => $pageId, 'feature_id' => $featureId, 'feature_value_id' => 1,
+                'min' => '0.00', 'max' => '0.00']]);
+
+        return $site;
     }
 
     public function testDescribeRequiresBothTheSwitchAndTheStore(): void
