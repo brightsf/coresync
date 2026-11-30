@@ -11,6 +11,7 @@ use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
 use Okay\Modules\Format\CoreSync\Core\Update\SchemaMigration;
+use Okay\Modules\Format\CoreSync\Core\Update\SchemaMigrationCatalog;
 use Okay\Modules\Format\CoreSync\Init\Init;
 use PHPUnit\Framework\TestCase;
 use Tests\Modules\Format\SeoFilter\Support\OkayDatabase;
@@ -40,8 +41,10 @@ final class CategoryFeatureSettingsStoreIntegration extends TestCase
             }
         };
         self::assertFalse(CategoryFeatureSettingsResolver::ready($settings));
-        $init->installCategoryFeatureSettings();
-        $init->installCategoryFeatureSettings();
+        $migrations = SchemaMigrationCatalog::discover($init);
+        self::assertArrayHasKey('1.10.0', $migrations);
+        $migrations['1.10.0']();
+        $migrations['1.10.0']();
         self::assertTrue(CategoryFeatureSettingsResolver::ready($settings));
         $store = new CategoryFeatureSettingsStore($database, $queries);
         $reader = new CategoryFeatureSettingsStore($database, $queries);

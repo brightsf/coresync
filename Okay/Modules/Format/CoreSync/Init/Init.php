@@ -529,6 +529,11 @@ class Init extends AbstractInit
         $this->installSettings()->set(VariantIdentifiersStore::READY, '1');
     }
 
+    public function update_1_10_0(): void
+    {
+        $this->installCategoryFeatureSettings();
+    }
+
     public function installCategoryFeatureSettings(): void
     {
         $this->installSchemaMigration()->execute(
