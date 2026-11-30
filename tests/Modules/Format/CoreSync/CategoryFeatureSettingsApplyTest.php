@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Modules\Format\CoreSync;
 
+use Aura\Sql\ExtendedPdo;
 use Okay\Core\Config;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
@@ -13,6 +14,7 @@ use Okay\Entities\FeaturesEntity;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsProjection;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
+use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLifecycleLock;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoReport;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
@@ -241,6 +243,31 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertSame(1, $store->writes);
     }
 
+    public function testSeoRepeatKeepsUniqueReferenceEventsBeforeApplyingDisplayLimit(): void
+    {
+        $first = new FilterSeoReport();
+        $first->issue('landings', '1', 'released');
+        for ($id = 2; $id <= 52; $id++) {
+            $first->issue('landings', (string) $id, 'adopted');
+        }
+        $first->issue('landings', '53', 'released');
+        $first->issue('landings', '54', 'write_failed');
+        $retry = new FilterSeoReport();
+        $retry->issue('landings', '1', 'released');
+        $retry->add('landings', 'released');
+        $retry->add('landings', 'unchanged');
+        $retry->add('landings', 'received');
+        $retry->retainReferenceEvents($first);
+        $retry->retainReferenceEvents($first);
+        $report = $retry->toArray();
+        self::assertSame(53, $report['issues_total']);
+        self::assertCount(FilterSeoReport::MAX_ISSUES, $report['issues']);
+        self::assertSame(2, $report['landings']['released']);
+        self::assertSame(1, $report['landings']['unchanged']);
+        self::assertSame(0, $report['landings']['adopted']);
+        self::assertFalse($retry->hasFailures());
+    }
+
     public function testSeoWriteFailureBeyondReportDisplayLimitIsStillDetected(): void
     {
         $report = new FilterSeoReport();
@@ -331,6 +358,10 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         };
         $api = new FakeSeoFilterExchangeApi();
         $manualId = $api->seedManualLanding('manual-landing', ['category_id' => $old]);
+        $adopted = $api->seedManualLanding('material-13', ['category_id' => 2]);
+        $released = $api->seedManualLanding('retired-landing', ['category_id' => $old, 'external_id' => '43']);
+        $env->map->add(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '43', 'local_id' => $released,
+            'applied_hash' => 'fixture', 'image_state' => FilterSeoApplier::MAP_ADOPTED]);
         $manual->page = (object) ['id' => $manualId, 'category_id' => $old, 'brand_id' => null, 'features' => [
             (object) ['feature_id' => $feature, 'feature_value_id' => 1, 'feature_url' => 'material', 'value_url' => 'steel'],
         ]];
@@ -372,6 +403,7 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             $row['external_id'] = $id;
             $row['data']['category_external_id'] = (string) $category;
             $row['data']['slug'] = 'material-' . $category;
+            $row['data']['adopt_existing'] = $id === '42';
             $row['hash'] = FilterSeoRowValidator::canonicalHash($row['data']);
             $lines[] = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
@@ -385,6 +417,14 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertFalse($api->landingByExternal('42')['visible']);
         self::assertSame('feature_not_filterable', $api->landingByExternal('42')['disabled_reason']);
         self::assertSame(1, $stats->filterSeo['landings']['disabled']);
+        self::assertSame('42', $api->getLanding($adopted)['external_id']);
+        self::assertNull($api->getLanding($released)['external_id']);
+        self::assertSame(['adopted:42', 'released:43'], array_values(array_map(static function (array $issue): string {
+            return $issue['code'] . ':' . $issue['external_id'];
+        }, array_filter($stats->filterSeo['issues'], static function (array $issue): bool {
+            return in_array($issue['code'], FilterSeoReport::REFERENCE_CODES, true);
+        }))));
+        self::assertSame(1, $stats->filterSeo['landings']['released']);
         self::assertSame($published, $resolver->active());
         self::assertSame(1, $store->writes);
     }
@@ -424,21 +464,66 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $category = (int) $env->map->findOne(['entity_type' => 'category', 'external_id' => '12'])->local_id;
         $store->rejectPublication = true;
         $calls = [];
+        $lockHeld = false;
+        $pdo = $this->createMock(ExtendedPdo::class);
+        $pdo->method('fetchValue')->willReturnCallback(static function (string $sql) use (&$lockHeld) {
+            if ($sql === 'SELECT DATABASE()') {
+                return 'test_db';
+            }
+            $lockHeld = strpos($sql, 'GET_LOCK') !== false;
+
+            return '1';
+        });
         $seo = $this->createMock(FilterSeoApplier::class);
-        $seo->method('apply')->willReturnCallback(static function () use ($resolver, $category, &$calls): array {
-            $calls[] = $resolver->forFilterSeo($category);
+        $seo->method('apply')->willReturnCallback(static function () use ($resolver, $category, &$calls, &$lockHeld): array {
+            $calls[] = [$resolver->forFilterSeo($category), $lockHeld];
 
             return (new FilterSeoReport())->toArray();
         });
-        $this->setSeoFixtures($env->applier, ['filterSeoApplier' => $seo]);
+        $this->setSeoFixtures($env->applier, ['filterSeoApplier' => $seo, 'featureLifecycleLock' => new FeatureLifecycleLock($pdo)]);
         $next = $this->full([]);
         $next['snapshot_version']++;
         $next['filter_seo'] = ['version' => '1.0.0'];
         [$status, $stats] = $this->runApply($env, $next);
         self::assertSame(Contract::STATUS_APPLIED, $status);
         self::assertSame('Publication rejected', $stats->categoryFeatureSettings['warning']);
-        self::assertSame([null, []], $calls);
+        self::assertSame([[null, true], [[], true]], $calls);
+        self::assertFalse($lockHeld);
         self::assertSame($published, $resolver->active());
+    }
+
+    public function testMediaExceptionAfterCandidateReappliesSeoAndPreservesOriginalError(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        $calls = [];
+        $seo = $this->createMock(FilterSeoApplier::class);
+        $seo->method('apply')->willReturnCallback(static function () use ($resolver, &$calls): array {
+            $calls[] = $resolver->forFilterSeo(1);
+
+            return (new FilterSeoReport())->toArray();
+        });
+        $this->setSeoFixtures($env->applier, ['filterSeoApplier' => $seo]);
+        $env->csimg->rows[1] = ['id' => 1, 'product_local_id' => 1, 'product_external_id' => '1'];
+        $manifest = $this->full(['12' => []]);
+        $manifest['filter_seo'] = ['version' => '1.0.0'];
+        $error = new \RuntimeException('media phase interrupted');
+        $phase = [];
+        try {
+            $this->runApplyWithCancel($env, $manifest, static function () use (&$calls, $error, &$phase): bool {
+                if ($calls !== []) {
+                    $phase = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
+                    throw $error;
+                }
+
+                return false;
+            });
+            self::fail('Expected the media exception');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($error, $caught);
+            self::assertContains('runImagesPhase', $phase);
+        }
+        self::assertSame([[], null], $calls);
+        self::assertSame(0, $store->writes);
     }
 
     private function setSeoFixtures(object $applier, array $fixtures): void

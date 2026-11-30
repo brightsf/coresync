@@ -134,6 +134,11 @@ class FilterSeoApplier
         return $this->report->toArray();
     }
 
+    public function lastReport(): ?FilterSeoReport
+    {
+        return $this->report;
+    }
+
     /** Check the complete report before its issue list is truncated for the wire payload. */
     public function hasFailures(): bool
     {

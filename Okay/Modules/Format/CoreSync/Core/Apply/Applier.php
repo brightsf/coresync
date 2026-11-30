@@ -424,6 +424,25 @@ class Applier
                 $this->completeFeatureLineageEvents($lineageJournal);
             }
             $this->finishProductDocumentStore($status, $stats);
+
+            if ($projection !== null) {
+                if ($status === Contract::STATUS_APPLIED) {
+                    if ($isCancelled()) {
+                        $status = Contract::STATUS_CANCELLED;
+                    } else {
+                        try {
+                            $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
+
+                            return $status;
+                        } catch (\Throwable $e) {
+                            $this->holdCategoryFeatureSettings($stats, $e);
+                        }
+                    }
+                }
+                $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
+            }
+
+            return $status;
         } catch (\Throwable $e) {
             if ($projection !== null) {
                 $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
@@ -440,26 +459,6 @@ class Applier
                 }
             }
         }
-
-        if ($projection === null) {
-            return $status;
-        }
-        if ($status === Contract::STATUS_APPLIED) {
-            if ($isCancelled()) {
-                $status = Contract::STATUS_CANCELLED;
-            } else {
-                try {
-                    $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
-
-                    return $status;
-                } catch (\Throwable $e) {
-                    $this->holdCategoryFeatureSettings($stats, $e);
-                }
-            }
-        }
-        $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
-
-        return $status;
     }
 
     /**
@@ -2159,8 +2158,16 @@ class Applier
     /** Re-evaluate the same SEO snapshot after the candidate context has been cleared. */
     private function reapplyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats): void
     {
+        $earlier = $stats->filterSeo !== null ? $this->filterSeoApplier->lastReport() : null;
         $stats->filterSeo = null;
         $this->applyFilterSeo($manifest, $stagingDir, $stats);
+        if ($earlier !== null) {
+            $latest = $this->filterSeoApplier->lastReport() ?? $earlier;
+            if ($latest !== $earlier) {
+                $latest->retainReferenceEvents($earlier);
+            }
+            $stats->filterSeo = $latest->toArray();
+        }
     }
 
     /**
@@ -2189,6 +2196,10 @@ class Applier
             }
         } catch (\Throwable $e) {
             if ($withProjection) {
+                $report = $this->filterSeoApplier->lastReport();
+                if ($report !== null) {
+                    $stats->filterSeo = $report->toArray();
+                }
                 throw $e;
             }
             $this->error('CoreSync apply: filter_seo не применён: ' . $e->getMessage());

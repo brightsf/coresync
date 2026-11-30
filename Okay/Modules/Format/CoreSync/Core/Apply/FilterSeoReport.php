@@ -67,6 +67,30 @@ class FilterSeoReport
         return false;
     }
 
+    /** Keep ownership changes from the earlier pass, even beyond the serialized issue limit. */
+    public function retainReferenceEvents(self $earlier): void
+    {
+        $events = [];
+        foreach ($this->issues as $issue) {
+            if (in_array($issue['code'], self::REFERENCE_CODES, true)) {
+                $events[$issue['file']][$issue['code']][$issue['external_id']] = true;
+            }
+        }
+        foreach ($earlier->issues as $issue) {
+            $file = $issue['file'];
+            $code = $issue['code'];
+            $id = $issue['external_id'];
+            if (!in_array($code, self::REFERENCE_CODES, true) || isset($events[$file][$code][$id])) {
+                continue;
+            }
+            $events[$file][$code][$id] = true;
+            $this->issues[] = $issue;
+            if ($file === self::FILE_LANDINGS && $code === 'released') {
+                $this->add($file, 'released');
+            }
+        }
+    }
+
     /** @return array<string, mixed> значение stats.filter_seo */
     public function toArray(): array
     {
