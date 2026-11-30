@@ -16,7 +16,6 @@ use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLifecycleLock;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
-use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoLandingSnapshot;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoReport;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
@@ -329,7 +328,8 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertSame(2, $store->writes);
     }
 
-    public function testHeldProjectionReappliesSeoToPublishedFacets(): void
+    /** @dataProvider projectionOutcomes */
+    public function testProjectionDefersLandingsUntilTheFacetIsPublished(bool $hold): void
     {
         [$env, $resolver, $store] = $this->environment();
         $rule = ['feature_external_id' => '45', 'position' => 0, 'show_in_filter' => true, 'show_in_preview' => false];
@@ -386,31 +386,21 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $languages->method('localIdsByHrefLang')->willReturn(['ru' => 1, 'uk' => 2]);
         $site = $this->siteReaderWithLandingCondition($factory, $languages, $resolver, $modules, $manualId, $feature);
         $capability = $this->createMock(FilterSeoCapability::class);
-        $capability->method('api')->willReturnCallback(static function () use ($api, $env): FakeSeoFilterExchangeApi {
+        $capability->method('api')->willReturnCallback(static function () use ($api, $env, $feature): FakeSeoFilterExchangeApi {
             // The exchange starts after dictionary application. Supply the site's existing option map.
             $key = ['entity_type' => Contract::ENTITY_FEATURE_VALUE, 'external_id' => '45:9011'];
             if (!$env->map->findOne($key)) {
-                $env->map->add($key + ['local_id' => 1, 'applied_hash' => 'fixture']);
+                $valueId = $env->fv->add(['feature_id' => $feature, 'value' => 'Нержавеющая сталь']);
+                $env->map->add($key + ['local_id' => $valueId, 'applied_hash' => 'fixture']);
             }
 
             return $api;
         });
-        $snapshots = $this->createMock(FilterSeoLandingSnapshot::class);
-        $snapshots->method('capture')->willReturnCallback(static function (int $id) use ($api): array {
-            return $api->getLanding($id);
-        });
-        $snapshots->method('undo')->willReturnCallback(static function (int $id, string $owner, ?array $original, callable $mutate) use ($api): void {
-            self::assertSame($owner, $api->getLanding($id)['external_id']);
-            $mutate();
-            if ($original !== null) {
-                $api->landings[$id] = $original;
-            }
-        });
         $this->setSeoFixtures($env->applier, [
-            'filterSeoApplier' => new FilterSeoApplier($capability, $site, null, null, null, $snapshots),
+            'filterSeoApplier' => new FilterSeoApplier($capability, $site),
             'categoryFeatureSite' => $site,
         ]);
-        $next = $this->full(['12' => [], '13' => [$rule]]);
+        $next = $this->full(['12' => $hold ? [] : [$rule], '13' => [$rule]]);
         $next['snapshot_version']++;
         $next['filter_seo'] = ['version' => '1.0.0'];
         $golden = gzdecode(file_get_contents(__DIR__ . '/fixtures/golden-filter-seo/full/filter-landings.ndjson.gz'));
@@ -432,28 +422,56 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $next['files'][] = $this->writeArchive('filter-meta.ndjson.gz', []);
         [$status, $stats] = $this->runApply($env, $next);
         self::assertSame(Contract::STATUS_APPLIED, $status);
-        self::assertStringContainsString('landing ' . $manualId, $stats->categoryFeatureSettings['warning']);
-        self::assertTrue($api->getLanding($manualId)['visible']);
-        self::assertTrue($api->landingByExternal('41')['visible']);
         self::assertNull($api->landingByExternal('46'));
         self::assertSame($original, $api->getLanding($adopted));
-        self::assertTrue($existingBeforeReplay['visible']);
-        self::assertSame($existingBeforeReplay, $api->getLanding($existing));
+        self::assertNotContains('saveLanding:' . $adopted, $api->writes);
+        self::assertTrue($api->getLanding($existing)['visible']);
         self::assertSame(0, $stats->filterSeo['landings']['disabled']);
-        self::assertSame(3, $stats->filterSeo['landings']['skipped']);
-        self::assertSame(1, $stats->filterSeo['landings']['deleted']);
+        self::assertSame(0, $stats->filterSeo['landings']['deleted']);
+        self::assertSame([], array_values(array_filter($env->map->writeLog, static function (array $write): bool {
+            return $write['entity_type'] === Contract::ENTITY_FILTER_LANDING
+                && in_array($write['external_id'], ['42', '46'], true);
+        })));
         foreach (['42', '46'] as $id) {
             self::assertEmpty($env->map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => $id]));
+            self::assertContains(['file' => 'landings', 'external_id' => $id, 'code' => 'feature_not_filterable', 'ref' => '45'],
+                $stats->filterSeo['issues']);
         }
         self::assertNull($api->getLanding($released)['external_id']);
-        self::assertSame(['adopted:42', 'released:42', 'released:43'], array_values(array_map(static function (array $issue): string {
+        self::assertSame(['released:43'], array_values(array_map(static function (array $issue): string {
             return $issue['code'] . ':' . $issue['external_id'];
         }, array_filter($stats->filterSeo['issues'], static function (array $issue): bool {
             return in_array($issue['code'], FilterSeoReport::REFERENCE_CODES, true);
         }))));
-        self::assertSame(2, $stats->filterSeo['landings']['released']);
-        self::assertSame($published, $resolver->active());
-        self::assertSame(1, $store->writes);
+        self::assertSame(1, $stats->filterSeo['landings']['released']);
+        self::assertTrue($api->landingByExternal('41')['visible']);
+
+        if ($hold) {
+            self::assertStringContainsString('landing ' . $manualId, $stats->categoryFeatureSettings['warning']);
+            self::assertSame(3, $stats->filterSeo['landings']['skipped']);
+            self::assertSame($existingBeforeReplay, $api->getLanding($existing));
+            self::assertSame($published, $resolver->active());
+            self::assertSame(1, $store->writes);
+
+            return;
+        }
+
+        self::assertNull($stats->categoryFeatureSettings);
+        self::assertSame(2, $stats->filterSeo['landings']['skipped']);
+        self::assertSame(2, $store->writes);
+        self::assertTrue($resolver->active()[2][0]['show_in_filter']);
+        $next['snapshot_version']++;
+        [$status, $retry] = $this->runApply($env, $next);
+        self::assertSame(Contract::STATUS_APPLIED, $status);
+        self::assertSame(1, $retry->filterSeo['landings']['created']);
+        self::assertSame(1, $retry->filterSeo['landings']['adopted']);
+        self::assertTrue($api->landingByExternal('46')['visible']);
+        self::assertSame('42', $api->getLanding($adopted)['external_id']);
+    }
+
+    public function projectionOutcomes(): array
+    {
+        return ['held' => [true], 'published' => [false]];
     }
 
     public function testUnexpectedSeoFailureLogsCauseLocallyAndRetriesWithPublishedPolicy(): void

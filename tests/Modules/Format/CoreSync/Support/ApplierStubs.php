@@ -1083,6 +1083,11 @@ final class FeaturesValuesEntityStub
         return $out;
     }
 
+    public function findOne(array $filter = [])
+    {
+        return $this->find($filter)[0] ?? false;
+    }
+
     /**
      * Контракт живой сущности (`Okay/Entities/FeaturesValuesEntity::deleteProductValue`): пустые
      * аргументы = отказ; непустой $featuresIds добавляет INNER JOIN `__features_values` и фильтр

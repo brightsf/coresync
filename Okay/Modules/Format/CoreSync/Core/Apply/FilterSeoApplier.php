@@ -2,9 +2,6 @@
 
 namespace Okay\Modules\Format\CoreSync\Core\Apply;
 
-use Aura\Sql\ExtendedPdo;
-use Okay\Core\Config;
-use Okay\Core\ServiceLocator;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\FilterSeoCapability;
 use Psr\Log\LoggerInterface;
@@ -14,8 +11,7 @@ use Psr\Log\LoggerInterface;
  * docs/contracts/satellite/filter-seo/v1, README разделы 3, 7-9). Зовётся Applier'ом в full V5 после
  * товаров и редиректов, когда карты категорий, брендов, свойств и значений уже обновлены этим снимком.
  *
- * Пишет через ExchangeApi. Точный откат временного перенятия восстанавливает снимок ручной страницы.
- * Своя запись = строка карты CoreSync типа
+ * Пишет в SeoFilter только через его ExchangeApi. Своя запись = строка карты CoreSync типа
  * filter_landing / filter_meta; ручные записи модуля не меняются и не удаляются, кроме явного
  * перенятия посадочной (`adopt_existing`). Признак перенятия хранится в карте (image_state = adopted):
  * перенятая страница при исчезновении строки освобождается, а не удаляется.
@@ -61,45 +57,29 @@ class FilterSeoApplier
     private $report;
     /** @var array<string, int> href_lang => id языка сайта */
     private $languages = [];
-    /** @var FilterSeoLandingSnapshot|null */
-    private $landingSnapshots;
-    /** @var array<string, array{id: int, manual: ?array}> */
-    private $tentativeLandings = [];
     private $withProjection = false;
-    private $replay = false;
 
     public function __construct(
         FilterSeoCapability $capability,
         FilterSeoSiteReader $site,
         ?LoggerInterface $logger = null,
         ?FilterSeoFileReader $fileReader = null,
-        ?FilterSeoRowValidator $validator = null,
-        ?FilterSeoLandingSnapshot $landingSnapshots = null
+        ?FilterSeoRowValidator $validator = null
     ) {
         $this->capability = $capability;
         $this->site = $site;
         $this->logger = $logger;
         $this->fileReader = $fileReader ?? new FilterSeoFileReader();
         $this->validator = $validator ?? new FilterSeoRowValidator();
-        $this->landingSnapshots = $landingSnapshots;
     }
 
     /**
      * @param array<string, mixed> $manifest принятый манифест с ключом filter_seo
      * @return array<string, mixed> значение stats.filter_seo
      */
-    public function apply(
-        array $manifest,
-        string $stagingDir,
-        MapGateway $map,
-        bool $withProjection = false,
-        bool $replay = false
-    ): array {
-        if (!$replay) {
-            $this->tentativeLandings = [];
-        }
+    public function apply(array $manifest, string $stagingDir, MapGateway $map, bool $withProjection = false): array
+    {
         $this->withProjection = $withProjection;
-        $this->replay = $replay;
         $this->report = new FilterSeoReport();
         $this->map = $map;
         $this->site->reset();
@@ -368,20 +348,17 @@ class FilterSeoApplier
             $siteReason = self::REASON_SLUG_TAKEN_BY_CATEGORY;
             $this->report->issue($kind, $externalId, 'slug_taken_by_category', $slug);
         }
+        $requirePublished = $this->withProjection && $own === null;
         $notFilterable = false;
         foreach ($conditions as $condition) {
-            if (!$this->site->featureFilterable($condition['feature_id'], $categoryId)) {
+            $featureId = $condition['feature_id'];
+            if (!$this->site->featureFilterable($featureId, $categoryId)
+                || ($requirePublished && !$this->site->publishedFeatureFilterable($featureId, $categoryId))) {
                 $notFilterable = true;
                 $this->report->issue($kind, $externalId, 'feature_not_filterable', $condition['external']);
             }
         }
-        if ($notFilterable && !$categoryTaken) {
-            $tentative = $this->replay ? ($this->tentativeLandings[$externalId] ?? null) : null;
-            if ($tentative !== null && $own === $tentative['id']) {
-                $this->undoTentativeLanding($externalId, $tentative, $mapRow, $slug);
-
-                return 'skipped';
-            }
+        if ($notFilterable && ($requirePublished || !$categoryTaken)) {
             if ($own !== null) {
                 $saved = (int) ($mapped['id'] ?? 0) === $own ? $mapped : $this->api->getLanding($own);
                 if ($saved !== null) {
@@ -445,9 +422,6 @@ class FilterSeoApplier
         }
 
         if ($adoptId !== null) {
-            if ($this->withProjection) {
-                $this->tentativeLandings[$externalId] = ['id' => $adoptId, 'manual' => $this->landingSnapshots()->capture($adoptId)];
-            }
             // Keep the manual provenance durable before ExchangeApi marks the page as managed.
             $this->recordMap(Contract::ENTITY_FILTER_LANDING, $externalId, $mapRow, $adoptId, '', self::MAP_ADOPTION_PENDING);
             $mapRow = $this->map->find(Contract::ENTITY_FILTER_LANDING, $externalId);
@@ -460,9 +434,6 @@ class FilterSeoApplier
                 . json_encode($this->api->getLanding($adoptId), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
         }
         $localId = (int) $this->api->saveLanding($target, $write);
-        if ($this->withProjection && $target === null) {
-            $this->tentativeLandings[$externalId] = ['id' => $localId, 'manual' => null];
-        }
 
         if ($adoptId !== null || ($pendingAdoption && $own !== null)) {
             $this->recordMap(Contract::ENTITY_FILTER_LANDING, $externalId, $mapRow, $localId, $digest, self::MAP_ADOPTED);
@@ -479,43 +450,6 @@ class FilterSeoApplier
             $mapRow !== null && $own !== null && (int) $mapRow->local_id === $own ? ($mapRow->image_state ?? null) : null);
 
         return $outcome ?? ($mapRow !== null && $own !== null && (int) $mapRow->local_id === $own ? 'updated' : 'created');
-    }
-
-    /** @param array{id: int, manual: ?array} $tentative */
-    private function undoTentativeLanding(string $externalId, array $tentative, ?object $mapRow, string $slug): void
-    {
-        $id = $tentative['id'];
-        $manual = $tentative['manual'];
-        $this->landingSnapshots()->undo($id, $externalId, $manual, function () use ($id, $manual, $mapRow): void {
-            if ($manual === null) {
-                $this->api->deleteLanding($id);
-            } else {
-                $this->api->releaseLanding($id);
-            }
-            if ($mapRow !== null) {
-                $this->map->removeChecked($mapRow);
-            }
-        });
-
-        $kind = FilterSeoReport::FILE_LANDINGS;
-        $this->report->add($kind, $manual === null ? 'deleted' : 'released');
-        if ($manual !== null) {
-            $this->report->issue($kind, $externalId, 'released', $slug);
-        }
-        unset($this->tentativeLandings[$externalId]);
-    }
-
-    private function landingSnapshots(): FilterSeoLandingSnapshot
-    {
-        if ($this->landingSnapshots === null) {
-            $services = ServiceLocator::getInstance();
-            $this->landingSnapshots = new FilterSeoLandingSnapshot(
-                $services->getService(ExtendedPdo::class),
-                $services->getService(Config::class)
-            );
-        }
-
-        return $this->landingSnapshots;
     }
 
     /**

@@ -65,6 +65,20 @@ class FilterSeoSiteReader
     public function featureFilterable(int $featureId, int $categoryId): bool
     {
         $policy = $this->categoryFeatureSettings === null ? null : $this->categoryFeatureSettings->forFilterSeo($categoryId);
+
+        return $this->featureFilterableWithPolicy($featureId, $categoryId, $policy);
+    }
+
+    /** The published policy is independent of the current candidate projection. */
+    public function publishedFeatureFilterable(int $featureId, int $categoryId): bool
+    {
+        $policy = $this->categoryFeatureSettings === null ? null : $this->categoryFeatureSettings->forCategory($categoryId);
+
+        return $this->featureFilterableWithPolicy($featureId, $categoryId, $policy);
+    }
+
+    private function featureFilterableWithPolicy(int $featureId, int $categoryId, ?array $policy): bool
+    {
         if ($policy === null || $this->localAvailabilityFacet($featureId)) {
             return $this->nativeFilterable($featureId, $categoryId);
         }

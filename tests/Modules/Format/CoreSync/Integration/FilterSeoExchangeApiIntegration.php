@@ -4,6 +4,10 @@ namespace Tests\Modules\Format\CoreSync\Integration;
 
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
+use Okay\Core\Settings;
+use Okay\Entities\FeaturesEntity;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
+use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
@@ -146,47 +150,51 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertTrue($this->api()->getLanding($id)['visible']);
     }
 
-    public function testHeldProjectionReplayRemovesNewLandingAndRestoresManualSnapshot(): void
+    public function testProjectionDefersSeoFilterWritesUntilTheFacetIsPublishedOnMysql(): void
     {
-        $site = new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]);
-        $applier = $this->applier($site);
         $map = $this->seedMap();
         $manual = $this->seedManualLanding(['brand_id' => 5, 'redirect_from' => ['old-manual-landing']]);
-        $this->pdo()->exec('UPDATE ok_format__seo_pages SET redirect_from_filter=0 WHERE id=' . $manual);
-        $this->pdo()->exec('DELETE FROM ok_lang_format__seo_pages WHERE lang_id=2 AND format__seo_pages_id=' . $manual);
-        $this->pdo()->exec('INSERT INTO ok_format__seo_pages_features (page_id,feature_id,feature_value_id,min,max)
-            VALUES (' . $manual . ',8,0,10,50)');
         $before = $this->api()->getLanding($manual);
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->willReturnMap([
+            [CategoryFeatureSettingsResolver::ENABLED, '1'],
+            [CategoryFeatureSettingsResolver::READY, '1'],
+        ]);
+        $store = $this->createMock(CategoryFeatureSettingsStore::class);
+        $store->method('generation')->willReturn(['categories' => [3 => [], 5 => []]]);
+        $resolver = new CategoryFeatureSettingsResolver($settings, $store);
+        $factory = $this->createMock(EntityFactory::class);
+        $features = $this->createMock(FeaturesEntity::class);
+        $features->method('findOne')->willReturn((object) ['visible' => 1]);
+        $factory->method('get')->willReturnCallback(static function (string $class) use ($features) {
+            return $class === FeaturesEntity::class ? $features : OkayDatabase::service(EntityFactory::class)->get($class);
+        });
+        $site = new FilterSeoSiteReader($factory, new ProductContentLanguageCatalog(OkayDatabase::service(Languages::class)), $resolver);
+        $applier = $this->applier($site);
         $manifest = $this->stageOnlyManualAdoption(true);
+        $rule = [['feature_id' => 8, 'show_in_filter' => true]];
+        $candidate = [3 => $rule, 5 => $rule];
+        $stats = [];
+        $apply = function () use ($applier, $manifest, $map, &$stats): void {
+            $stats = $applier->apply($manifest, $this->staging, new MapGateway($map), true);
+        };
 
-        $applier->apply($manifest, $this->staging, new MapGateway($map), true);
-        $this->assertSame('44', $this->api()->getLanding($manual)['external_id']);
-        $this->assertEmpty($this->api()->getLanding($manual)['ranges']);
-        $new = (int) $map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '42'])->local_id;
-        $this->assertTrue($this->api()->getLanding($new)['visible']);
-
-        $site->notFilterable[8] = true;
-        $createdBeforeUndo = $this->api()->getLanding($new);
-        $this->pdo()->exec("CREATE TRIGGER stop_tentative_delete BEFORE DELETE ON ok_format__seo_pages
-            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected delete failure'");
-        try {
-            $failed = $applier->apply($manifest, $this->staging, new MapGateway($map), false, true);
-            $this->assertSame(1, $failed['landings']['failed']);
-            $this->assertSame($createdBeforeUndo, $this->api()->getLanding($new));
-            $this->assertNotEmpty($map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '42']));
-            $this->assertSame($before, $this->api()->getLanding($manual));
-            $this->assertSame(1, $failed['landings']['released']);
-        } finally {
-            $this->pdo()->exec('DROP TRIGGER stop_tentative_delete');
+        $resolver->withinProjection($candidate, $apply);
+        $this->assertSame(2, $stats['landings']['skipped']);
+        foreach (['42', '44'] as $id) {
+            $this->assertContains(['file' => 'landings', 'external_id' => $id, 'code' => 'feature_not_filterable', 'ref' => '102'],
+                $stats['issues']);
         }
-
-        $repeat = $applier->apply($manifest, $this->staging, new MapGateway($map), false, true);
-        $this->assertSame($before, $this->api()->getLanding($manual));
-        $this->assertNull($this->api()->getLanding($new));
         $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
-        $this->assertSame(2, $repeat['landings']['skipped']);
-        $this->assertSame(1, $repeat['landings']['deleted']);
-        $this->assertSame(0, $repeat['landings']['released']);
+        $this->assertSame($before, $this->api()->getLanding($manual));
+        $this->assertSame(1, $this->countRows('SELECT COUNT(*) FROM ok_format__seo_pages'));
+
+        $resolver->publish(2, $candidate);
+        $resolver->withinProjection($candidate, $apply);
+        $this->assertSame(1, $stats['landings']['created']);
+        $this->assertSame(1, $stats['landings']['adopted']);
+        $this->assertSame('44', $this->api()->getLanding($manual)['external_id']);
+        $this->assertSame(1, $this->countRows("SELECT COUNT(*) FROM ok_format__seo_pages WHERE external_id='42' AND visible=1"));
     }
 
     public function testAdoptionMapFailuresBeforeAndAfterRealLandingWrite(): void
