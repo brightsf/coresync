@@ -2160,7 +2160,7 @@ class Applier
     {
         $earlier = $stats->filterSeo !== null ? $this->filterSeoApplier->lastReport() : null;
         $stats->filterSeo = null;
-        $this->applyFilterSeo($manifest, $stagingDir, $stats);
+        $this->applyFilterSeo($manifest, $stagingDir, $stats, false, $earlier !== null);
         if ($earlier !== null) {
             $latest = $this->filterSeoApplier->lastReport() ?? $earlier;
             if ($latest !== $earlier) {
@@ -2176,7 +2176,13 @@ class Applier
      *
      * @param array<string, mixed> $manifest
      */
-    private function applyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats, bool $withProjection = false): void
+    private function applyFilterSeo(
+        array $manifest,
+        string $stagingDir,
+        ApplyStats $stats,
+        bool $withProjection = false,
+        bool $replay = false
+    ): void
     {
         if ($this->schemaMajor !== 5 || !array_key_exists(Contract::MANIFEST_FILTER_SEO_KEY, $manifest)) {
             return;
@@ -2190,7 +2196,7 @@ class Applier
             return;
         }
         try {
-            $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map);
+            $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map, $withProjection, $replay);
             if ($withProjection && $this->filterSeoApplier->hasFailures()) {
                 throw new ManifestException('Category feature settings were held because filter_seo failed');
             }

@@ -16,6 +16,7 @@ use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLifecycleLock;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoLandingSnapshot;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoReport;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
@@ -339,9 +340,14 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $feature = (int) $env->map->findOne(['entity_type' => 'feature', 'external_id' => '45'])->local_id;
         $manual = new class {
             public $page;
+            public $observeCandidate;
 
             public function find(array $filter): array
             {
+                if (!isset($filter['source'])) {
+                    ($this->observeCandidate)();
+                }
+
                 return $this->page->category_id === $filter['category_id'] ? [$this->page] : [];
             }
 
@@ -352,7 +358,16 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         };
         $api = new FakeSeoFilterExchangeApi();
         $manualId = $api->seedManualLanding('manual-landing', ['category_id' => $old]);
-        $adopted = $api->seedManualLanding('material-13', ['category_id' => 2]);
+        $adopted = $api->seedManualLanding('material-13', ['category_id' => 2, 'brand_id' => 77,
+            'redirect_from' => ['manual-history'], 'conditions' => [['feature_id' => 90, 'value_ids' => [91]]]]);
+        $original = $api->getLanding($adopted);
+        $existing = $api->seedManualLanding('existing-13', ['category_id' => 2, 'external_id' => '47']);
+        $existingBeforeReplay = null;
+        $manual->observeCandidate = static function () use ($api, $existing, &$existingBeforeReplay): void {
+            $existingBeforeReplay = $api->getLanding($existing);
+        };
+        $env->map->add(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '47', 'local_id' => $existing,
+            'applied_hash' => 'existing', 'image_state' => null]);
         $released = $api->seedManualLanding('retired-landing', ['category_id' => $old, 'external_id' => '43']);
         $env->map->add(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '43', 'local_id' => $released,
             'applied_hash' => 'fixture', 'image_state' => FilterSeoApplier::MAP_ADOPTED]);
@@ -380,8 +395,19 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
 
             return $api;
         });
+        $snapshots = $this->createMock(FilterSeoLandingSnapshot::class);
+        $snapshots->method('capture')->willReturnCallback(static function (int $id) use ($api): array {
+            return $api->getLanding($id);
+        });
+        $snapshots->method('undo')->willReturnCallback(static function (int $id, string $owner, ?array $original, callable $mutate) use ($api): void {
+            self::assertSame($owner, $api->getLanding($id)['external_id']);
+            $mutate();
+            if ($original !== null) {
+                $api->landings[$id] = $original;
+            }
+        });
         $this->setSeoFixtures($env->applier, [
-            'filterSeoApplier' => new FilterSeoApplier($capability, $site),
+            'filterSeoApplier' => new FilterSeoApplier($capability, $site, null, null, null, $snapshots),
             'categoryFeatureSite' => $site,
         ]);
         $next = $this->full(['12' => [], '13' => [$rule]]);
@@ -393,10 +419,11 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $row['data']['redirect_from'] = [];
         $row['data']['conditions'][0]['feature_external_id'] = '45';
         $lines = [];
-        foreach (['12' => '41', '13' => '42'] as $category => $id) {
+        foreach (['41' => 12, '42' => 13, '46' => 13, '47' => 13] as $id => $category) {
+            $id = (string) $id;
             $row['external_id'] = $id;
             $row['data']['category_external_id'] = (string) $category;
-            $row['data']['slug'] = 'material-' . $category;
+            $row['data']['slug'] = ['41' => 'material-12', '42' => 'material-13', '46' => 'new-13', '47' => 'existing-13'][$id];
             $row['data']['adopt_existing'] = $id === '42';
             $row['hash'] = FilterSeoRowValidator::canonicalHash($row['data']);
             $lines[] = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -408,18 +435,23 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertStringContainsString('landing ' . $manualId, $stats->categoryFeatureSettings['warning']);
         self::assertTrue($api->getLanding($manualId)['visible']);
         self::assertTrue($api->landingByExternal('41')['visible']);
-        self::assertTrue($api->landingByExternal('42')['visible']);
-        self::assertNull($api->landingByExternal('42')['disabled_reason']);
+        self::assertNull($api->landingByExternal('46'));
+        self::assertSame($original, $api->getLanding($adopted));
+        self::assertTrue($existingBeforeReplay['visible']);
+        self::assertSame($existingBeforeReplay, $api->getLanding($existing));
         self::assertSame(0, $stats->filterSeo['landings']['disabled']);
-        self::assertSame(1, $stats->filterSeo['landings']['skipped']);
-        self::assertSame('42', $api->getLanding($adopted)['external_id']);
+        self::assertSame(3, $stats->filterSeo['landings']['skipped']);
+        self::assertSame(1, $stats->filterSeo['landings']['deleted']);
+        foreach (['42', '46'] as $id) {
+            self::assertEmpty($env->map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => $id]));
+        }
         self::assertNull($api->getLanding($released)['external_id']);
-        self::assertSame(['adopted:42', 'released:43'], array_values(array_map(static function (array $issue): string {
+        self::assertSame(['adopted:42', 'released:42', 'released:43'], array_values(array_map(static function (array $issue): string {
             return $issue['code'] . ':' . $issue['external_id'];
         }, array_filter($stats->filterSeo['issues'], static function (array $issue): bool {
             return in_array($issue['code'], FilterSeoReport::REFERENCE_CODES, true);
         }))));
-        self::assertSame(1, $stats->filterSeo['landings']['released']);
+        self::assertSame(2, $stats->filterSeo['landings']['released']);
         self::assertSame($published, $resolver->active());
         self::assertSame(1, $store->writes);
     }

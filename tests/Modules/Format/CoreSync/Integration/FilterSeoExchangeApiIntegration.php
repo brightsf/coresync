@@ -5,6 +5,7 @@ namespace Tests\Modules\Format\CoreSync\Integration;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoApplier;
+use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoSiteReader;
 use Okay\Modules\Format\CoreSync\Core\Apply\MapGateway;
 use Okay\Modules\Format\CoreSync\Core\Contract;
@@ -145,6 +146,49 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertTrue($this->api()->getLanding($id)['visible']);
     }
 
+    public function testHeldProjectionReplayRemovesNewLandingAndRestoresManualSnapshot(): void
+    {
+        $site = new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]);
+        $applier = $this->applier($site);
+        $map = $this->seedMap();
+        $manual = $this->seedManualLanding(['brand_id' => 5, 'redirect_from' => ['old-manual-landing']]);
+        $this->pdo()->exec('UPDATE ok_format__seo_pages SET redirect_from_filter=0 WHERE id=' . $manual);
+        $this->pdo()->exec('DELETE FROM ok_lang_format__seo_pages WHERE lang_id=2 AND format__seo_pages_id=' . $manual);
+        $this->pdo()->exec('INSERT INTO ok_format__seo_pages_features (page_id,feature_id,feature_value_id,min,max)
+            VALUES (' . $manual . ',8,0,10,50)');
+        $before = $this->api()->getLanding($manual);
+        $manifest = $this->stageOnlyManualAdoption(true);
+
+        $applier->apply($manifest, $this->staging, new MapGateway($map), true);
+        $this->assertSame('44', $this->api()->getLanding($manual)['external_id']);
+        $this->assertEmpty($this->api()->getLanding($manual)['ranges']);
+        $new = (int) $map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '42'])->local_id;
+        $this->assertTrue($this->api()->getLanding($new)['visible']);
+
+        $site->notFilterable[8] = true;
+        $createdBeforeUndo = $this->api()->getLanding($new);
+        $this->pdo()->exec("CREATE TRIGGER stop_tentative_delete BEFORE DELETE ON ok_format__seo_pages
+            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected delete failure'");
+        try {
+            $failed = $applier->apply($manifest, $this->staging, new MapGateway($map), false, true);
+            $this->assertSame(1, $failed['landings']['failed']);
+            $this->assertSame($createdBeforeUndo, $this->api()->getLanding($new));
+            $this->assertNotEmpty($map->findOne(['entity_type' => Contract::ENTITY_FILTER_LANDING, 'external_id' => '42']));
+            $this->assertSame($before, $this->api()->getLanding($manual));
+            $this->assertSame(1, $failed['landings']['released']);
+        } finally {
+            $this->pdo()->exec('DROP TRIGGER stop_tentative_delete');
+        }
+
+        $repeat = $applier->apply($manifest, $this->staging, new MapGateway($map), false, true);
+        $this->assertSame($before, $this->api()->getLanding($manual));
+        $this->assertNull($this->api()->getLanding($new));
+        $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
+        $this->assertSame(2, $repeat['landings']['skipped']);
+        $this->assertSame(1, $repeat['landings']['deleted']);
+        $this->assertSame(0, $repeat['landings']['released']);
+    }
+
     public function testAdoptionMapFailuresBeforeAndAfterRealLandingWrite(): void
     {
         $api = $this->api();
@@ -236,16 +280,23 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         return new FilterSeoApplier($capability, $site ?? new FakeFilterSeoSiteReader(['ru' => 1, 'uk' => 2]));
     }
 
-    private function stageOnlyManualAdoption(): array
+    private function stageOnlyManualAdoption(bool $withFeature = false): array
     {
         $manifest = $this->stage('full');
         $path = $this->staging . '/' . Contract::FILTER_SEO_LANDINGS_FILE;
         $lines = explode("\n", gzdecode(file_get_contents($path)));
-        $gz = gzencode($lines[3] . "\n");
+        $selected = [$lines[3]];
+        if ($withFeature) {
+            $row = json_decode($lines[3], true);
+            $row['data']['conditions'] = [['feature_external_id' => '102', 'value_external_ids' => ['9021']]];
+            $row['hash'] = FilterSeoRowValidator::canonicalHash($row['data']);
+            $selected = [$lines[1], json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
+        }
+        $gz = gzencode(implode("\n", $selected) . "\n");
         file_put_contents($path, $gz);
         foreach ($manifest['files'] as &$file) {
             if ($file['name'] === Contract::FILTER_SEO_LANDINGS_FILE) {
-                $file['rows'] = 1;
+                $file['rows'] = count($selected);
                 $file['bytes'] = strlen($gz);
                 $file['sha256'] = hash('sha256', $gz);
                 break;
