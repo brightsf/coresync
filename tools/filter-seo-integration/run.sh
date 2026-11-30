@@ -3,7 +3,7 @@
 #
 # Один прогон = своя internal docker-сеть + одноразовый MySQL 8 (tmpfs, без портов наружу) +
 # контейнер PHP 7.4 с read-only хостом OkayCMS 4.5.2. Сборка повторяет tools/suite/run.sh
-# seofilter-canon: его модуль монтируется поверх копии хоста, его Support (OkayDatabase, DbTestCase)
+# seofilter-canon: модуль монтируется поверх копии хоста, Support (OkayDatabase, DbTestCase)
 # и bootstrap берутся оттуда же; CoreSync и его тесты монтируются отдельно (/cs). Всё удаляется
 # на выходе. Основной сьют tools/php74-suite этот тест не исполняет (нет БД): имя файла без Test.php.
 #
@@ -11,7 +11,11 @@
 #   bash /Users/formatiai/b2bCRM/docs/stages/exec/heavy-run.sh planner-N bash tools/filter-seo-integration/run.sh
 #
 # Аргумент category-feature-settings-store запускает тест поколений CoreSync на той же одноразовой БД.
-# Переменные: FILTER_SEO_OKAY_ROOT (хост 4.5.2), FILTER_SEO_SEOFILTER_ROOT (seofilter-canon),
+# landing-guard проверяет защиту посадочных на Okay 4.5.2 / SeoFilter 0.1.0.
+# Для Okay 4.2.1 / SeoFilter 0.0.1 указать FILTER_SEO_OKAY_ROOT с хостом 4.2.1.
+# В landing-guard можно задать каталог модуля через FILTER_SEO_SITE_MODULE.
+# По умолчанию для 4.2.1 берётся SeoFilter хоста, для 4.5.2 — из seofilter-canon.
+# Переменные: FILTER_SEO_OKAY_ROOT, FILTER_SEO_SEOFILTER_ROOT (seofilter-canon),
 # FILTER_SEO_PHP74_IMAGE, FILTER_SEO_MYSQL_IMAGE.
 
 set -euo pipefail
@@ -20,26 +24,37 @@ case "${1:-filter-seo}" in
   filter-seo) test_name=FilterSeoExchangeApiIntegration ;;
   category-feature-settings-store) test_name=CategoryFeatureSettingsStoreIntegration ;;
   main-image-repair) test_name=MainImageRepairIntegration ;;
-  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|main-image-repair]' >&2; exit 2 ;;
+  landing-guard) test_name=FilterSeoLandingGuardIntegration ;;
+  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|main-image-repair|landing-guard]' >&2; exit 2 ;;
 esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 okay_root="${FILTER_SEO_OKAY_ROOT:-/Volumes/ex/repo/artaz/azs-evrokub.ru}"
 seofilter_root="${FILTER_SEO_SEOFILTER_ROOT:-/Users/formatiai/Projects/seofilter-canon}"
+seofilter_module="$seofilter_root/Okay/Modules/Format/SeoFilter"
 php_image="${FILTER_SEO_PHP74_IMAGE:-inua-theme-wave-php74:latest}"
 mysql_image="${FILTER_SEO_MYSQL_IMAGE:-mysql:8.0}"
 
 fail() { echo "filter-seo-integration: $*" >&2; exit 2; }
 
 [ -r "$okay_root/vendor/autoload.php" ] || fail "Okay host has no vendor/autoload.php: $okay_root"
-grep -q "public string \$version = '4.5.2'" "$okay_root/Okay/Core/Config.php" \
-  || fail "Okay host is not 4.5.2: $okay_root"
+host_config="$okay_root/Okay/Core/Config.php"
+if [[ "$test_name" == FilterSeoLandingGuardIntegration ]] && grep -Fq "\$version = '4.2.1';" "$host_config"; then
+  seofilter_module="$okay_root/Okay/Modules/Format/SeoFilter"
+else
+  grep -Fq "public string \$version = '4.5.2'" "$host_config" || fail "Okay host is not 4.5.2: $okay_root"
+fi
 for dir in Okay/Modules/Format/SeoFilter config Okay/log compiled cache backend/design/compiled; do
   [ -d "$okay_root/$dir" ] || fail "Okay host lacks mount point $dir"
 done
-[ -r "$seofilter_root/Okay/Modules/Format/SeoFilter/Exchange/ExchangeApi.php" ] \
-  || fail "no canonical SeoFilter ExchangeApi at $seofilter_root"
+if [[ "$test_name" == FilterSeoLandingGuardIntegration ]]; then
+  seofilter_module="${FILTER_SEO_SITE_MODULE:-$seofilter_module}"
+  [ -r "$seofilter_module/Init/Init.php" ] && [ -r "$seofilter_module/Init/module.json" ] \
+    || fail "no SeoFilter module at $seofilter_module"
+else
+  [ -r "$seofilter_module/Exchange/ExchangeApi.php" ] || fail "no canonical SeoFilter ExchangeApi at $seofilter_module"
+fi
 [ -r "$seofilter_root/tools/suite/bootstrap.php" ] || fail "no SeoFilter suite bootstrap at $seofilter_root"
 docker image inspect "$php_image" >/dev/null 2>&1 || fail "missing image $php_image"
 docker image inspect "$mysql_image" >/dev/null 2>&1 || fail "missing image $mysql_image"
@@ -83,7 +98,7 @@ set +e
 docker run --rm --network "$network" \
   --env PHPRC=/suite/tools/suite/php.ini \
   --volume "$okay_root:/workspace:ro" \
-  --volume "$seofilter_root/Okay/Modules/Format/SeoFilter:/workspace/Okay/Modules/Format/SeoFilter:ro" \
+  --volume "$seofilter_module:/workspace/Okay/Modules/Format/SeoFilter:ro" \
   --volume "$seofilter_root/tools/suite/okay-config:/workspace/config:ro" \
   --tmpfs /workspace/Okay/log:rw \
   --tmpfs /workspace/compiled:rw \
