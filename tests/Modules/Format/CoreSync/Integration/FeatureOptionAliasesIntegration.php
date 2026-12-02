@@ -349,6 +349,37 @@ final class FeatureOptionAliasesIntegration extends TestCase
     }
 
 
+    public function testAutomaticOptionAvoidsManualTokenWithoutChangingManualValue(): void
+    {
+        [$applier,$map]=$this->environment();
+        $values=OkayDatabase::service(EntityFactory::class)->get(FeaturesValuesEntity::class);
+        OkayDatabase::service(Languages::class)->setLangId(1);
+        $manual=(int)$values->add(['feature_id'=>7,'value'=>'PRB-1','translit'=>'prbm1']);
+        $before=OkayDatabase::pdo()->query('SELECT * FROM ok_features_values WHERE id='.$manual)->fetch(\PDO::FETCH_ASSOC);
+        $line=$this->distinctCollisionLine();$line['data']['option_records']=array_values(array_filter($line['data']['option_records'],static function($o){return $o['external_id']==='10';}));
+        $this->apply($applier,$line);
+        $id=$map->localId(Contract::ENTITY_FEATURE_VALUE,'58:10');
+        self::assertNotSame($manual,$id);
+        self::assertSame('prbm1h'.substr(hash('sha256','prbm1'),0,32),OkayDatabase::pdo()->query('SELECT translit FROM ok_features_values WHERE id='.(int)$id)->fetchColumn());
+        self::assertSame($before,OkayDatabase::pdo()->query('SELECT * FROM ok_features_values WHERE id='.$manual)->fetch(\PDO::FETCH_ASSOC));
+        self::assertSame(1,$this->apply($applier,$line)->skipped);
+    }
+
+    public function testExistingManagedFreeValuesWithDuplicateTokensKeepIdsAndGetDistinctTokens(): void
+    {
+        [$applier,$map]=$this->environment();$values=OkayDatabase::service(EntityFactory::class)->get(FeaturesValuesEntity::class);
+        OkayDatabase::service(Languages::class)->setLangId(1);
+        $first=(int)$values->add(['feature_id'=>7,'value'=>'PRB-1','translit'=>'prbm1']);
+        $second=(int)$values->add(['feature_id'=>7,'value'=>'PRBM1','translit'=>'prbm1']);
+        foreach([101=>$first,102=>$second]as$pid=>$id){OkayDatabase::pdo()->exec('INSERT INTO ok_products_features_values VALUES('.$pid.','.$id.')');$map->recordCreate(Contract::ENTITY_FEATURE_LINK,'p'.$pid.':v'.$id,$id,'owned');}
+        $resolve=new ReflectionMethod(Applier::class,'resolveFeatureValueId');$resolve->setAccessible(true);
+        self::assertSame($second,$resolve->invoke($applier,7,'PRBM1',new ApplyStats()));
+        self::assertSame('prbm1h'.substr(hash('sha256','prbm1'),0,32),OkayDatabase::pdo()->query('SELECT translit FROM ok_features_values WHERE id='.$second)->fetchColumn());
+        self::assertSame('prbm1',OkayDatabase::pdo()->query('SELECT translit FROM ok_features_values WHERE id='.$first)->fetchColumn());
+        self::assertSame($second,$resolve->invoke($applier,7,'PRBM1',new ApplyStats()));
+        self::assertSame(2,(int)OkayDatabase::pdo()->query('SELECT COUNT(*) FROM ok_features_values')->fetchColumn());
+    }
+
     public function testNormalizedLookupSeesValuesPastTheNativeDefaultPage(): void
     {
         [$applier]=$this->environment();

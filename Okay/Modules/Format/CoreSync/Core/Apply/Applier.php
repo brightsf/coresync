@@ -1371,11 +1371,12 @@ class Applier
                 $row=$this->map->find(Contract::ENTITY_FEATURE_VALUE,$key);
                 if($row!==null && (int)$row->local_id>0) { $mapped[(int)$row->local_id][$key]=$normal; }
             }
-            $tokens=FeatureOptionAliases::tokens($line['data']['option_records'],$excluded);
+            [$reserved,$preferred]=$this->protectedFeatureTokens((string)$feature,$records,$excluded);
+            $tokens=FeatureOptionAliases::tokens($line['data']['option_records'],$excluded,$reserved,$preferred);
             foreach($tokens as $optionId=>$token) {
                 $key=$feature.':'.$optionId;$this->v5OptionTokens[$key]=$token;
                 $base=FeatureValueTranslit::fromValue($records[$key]['value']);
-                if(count($byBase[$base]??[])>1) { $this->v5OptionTokenOverrides[$key]=true; }
+                if(count($byBase[$base]??[])>1 || $token!==$base) { $this->v5OptionTokenOverrides[$key]=true; }
             }
             foreach($mapped as $id=>$keys) {
                 if(count(array_unique(array_values($keys)))<2) { continue; }
@@ -1390,6 +1391,30 @@ class Applier
                 }
             }
         }
+    }
+
+    /** Protected native rows keep their URLs, including legacy bounded tokens. */
+    private function protectedFeatureTokens(string $feature, array $records, array $excluded): array
+    {
+        $id=$this->map->localId(Contract::ENTITY_FEATURE,$feature);
+        if($id===null || $id<1) { return [[],[]]; }
+        if(method_exists($this->featuresValuesEntity,'noLimit')) { $this->featuresValuesEntity->noLimit(); }
+        $rows=$this->map->findEntityRows($this->featuresValuesEntity,['feature_id'=>$id]);
+        $reserved=[];$preferred=[];
+        foreach($rows as $row) {
+            $owners=$this->map->findByLocalId(Contract::ENTITY_FEATURE_VALUE,(int)$row->id);
+            $automatic=$owners!==[];
+            foreach($owners as $owner) {
+                $key=(string)$owner->external_id;
+                if(!isset($records[$key]) || in_array($records[$key]['external_id'],$excluded,true)) { $automatic=false;break; }
+            }
+            if($automatic || (string)$row->translit==='') { continue; }
+            $token=(string)$row->translit;$normal=FeatureValueIdentity::normalize((string)$row->value);
+            if(isset($reserved[$token]) && $reserved[$token]!==$normal) { $reserved[$token]="\0multiple protected meanings"; }
+            else { $reserved[$token]=$normal; }
+            if(!isset($preferred[$normal])) { $preferred[$normal]=$token; }
+        }
+        return [$reserved,$preferred];
     }
 
     private function v5OptionToken(string $key,string $value): string
@@ -5134,7 +5159,7 @@ class Applier
     {
         $token=FeatureValueTranslit::fromValue($value);
         $existing=$this->findFeatureValueId($featureId,$value,$token);
-        if($existing>0) { return $existing; }
+        if($existing>0) { $this->repairOwnedFreeValueToken($featureId,$existing,$value);return $existing; }
         $identity=FeatureValueIdentity::normalize($value);
         $index=$this->identityIndex($featureId);
         if(isset($index['tokens'][$token]) && $index['tokens'][$token]!==$identity) {
@@ -5166,6 +5191,41 @@ class Applier
         ++$stats->errors;
         $this->error('CoreSync apply: normalized feature value could not be written');
         return 0;
+    }
+
+    private function repairOwnedFreeValueToken(int $featureId,int $id,string $value): void
+    {
+        if($this->schemaMajor!==5) { return; }
+        $index=$this->identityIndex($featureId);$row=$index['rows'][$id];
+        $identity=FeatureValueIdentity::normalize($value);
+        if(($index['tokens'][(string)$row->translit]??$identity)===$identity) { return; }
+        $owners=$this->map->findByLocalId(Contract::ENTITY_FEATURE_VALUE,$id);
+        foreach($owners as $owner) {
+            $policy=$this->v5AdoptionPlan!==null?$this->v5AdoptionPlan->option((string)$owner->external_id):null;
+            if($policy!==null && (isset($policy['mode']) || $policy['local_id']!==null)) { return; }
+        }
+        $managed=$owners!==[];
+        foreach($this->map->findByLocalId(Contract::ENTITY_FEATURE_LINK,$id) as $owner) {
+            $managed=$managed || (string)$owner->applied_hash==='owned';
+        }
+        if(!$managed) { return; }
+        $token=FeatureValueIdentity::collisionToken($value);
+        if(isset($index['tokens'][$token]) && $index['tokens'][$token]!==$identity) {
+            throw new ManifestException('feature value normalized hash collision');
+        }
+        unset($index);
+        $previous=$this->languages!==null?(int)$this->languages->getLangId():null;
+        try {
+            $ids=array_values($this->productContentLanguageIds);
+            if($ids===[]) { $ids=[$previous]; }
+            foreach($ids as $language) {
+                if($this->languages!==null) { $this->languages->setLangId($language); }
+                $this->map->updateEntityChecked($this->featuresValuesEntity,$id,['translit'=>$token],'feature value collision token');
+            }
+        } finally {
+            if($previous!==null) { $this->languages->setLangId($previous); }
+            $this->clearIdentityRows($featureId);
+        }
     }
 
     private function findFeatureValueId(int $featureId, string $value, string $translit): int
