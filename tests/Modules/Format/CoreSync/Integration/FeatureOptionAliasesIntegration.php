@@ -349,6 +349,18 @@ final class FeatureOptionAliasesIntegration extends TestCase
     }
 
 
+    public function testNormalizedLookupSeesValuesPastTheNativeDefaultPage(): void
+    {
+        [$applier]=$this->environment();
+        $values=OkayDatabase::service(EntityFactory::class)->get(FeaturesValuesEntity::class);
+        $languages=OkayDatabase::service(Languages::class);$languages->setLangId(1);
+        for($i=0;$i<105;++$i) { $values->add(['feature_id'=>7,'value'=>'Earlier '.$i,'translit'=>'earlier'.$i]); }
+        $last=(int)$values->add(['feature_id'=>7,'value'=>'PRB-1','translit'=>'legacy-prbm1']);
+        $resolve=new ReflectionMethod(Applier::class,'resolveFeatureValueId');$resolve->setAccessible(true);
+        self::assertSame($last,$resolve->invoke($applier,7,'prb-1',new ApplyStats()));
+        self::assertSame(106,(int)OkayDatabase::pdo()->query('SELECT COUNT(*) FROM ok_features_values')->fetchColumn());
+    }
+
     /** @dataProvider repairLabels */
     public function testFullActuallyInvokesNativeDuplicateRepair(string $first, string $second, string $token): void
     {

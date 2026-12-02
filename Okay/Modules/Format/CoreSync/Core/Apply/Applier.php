@@ -5099,6 +5099,7 @@ class Applier
         $language = $this->languages !== null ? (int)$this->languages->getLangId() : 0;
         $key = $featureId . ':' . $language;
         if (!isset($this->featureValueIdentityRows[$key])) {
+            if (method_exists($this->featuresValuesEntity, 'noLimit')) { $this->featuresValuesEntity->noLimit(); }
             $rows = $this->featuresValuesEntity->find(['feature_id'=>$featureId]);
             usort($rows, static function($a,$b):int { return (int)$a->id <=> (int)$b->id; });
             $this->featureValueIdentityRows[$key]=$rows;

@@ -11,6 +11,7 @@ final class FeatureValueIdentityTest extends TestCase
     public function testFreshImportLoadsEachFeatureDictionaryOnceAndExtendsItsIdentityIndex(): void
     {
         $values=$this->createMock(FeaturesValuesEntity::class);
+        $values->expects(self::once())->method('noLimit');
         $values->expects(self::once())->method('find')->with(['feature_id'=>7])->willReturn([]);
         $written=[];
         $values->method('add')->willReturnCallback(static function($row)use(&$written){$written[]=$row;return count($written)+100;});
