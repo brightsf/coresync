@@ -137,6 +137,19 @@ class ApplierTest extends TestCase
 
     // ----------------------------------------------------------------- golden
 
+    public function testOverlongGeneratedBrandUrlRejectsOnlyThatRow(): void
+    {
+        $this->gzLines('brands.ndjson.gz', [
+            json_encode(['external_id' => 'bad', 'hash' => str_repeat('a',64), 'data' => ['name' => str_repeat('Щ',240), 'slug' => '', 'is_active' => true]]),
+            json_encode(['external_id' => 'good', 'hash' => str_repeat('b',64), 'data' => ['name' => 'Good', 'slug' => 'good', 'is_active' => true]]),
+        ]);
+        $env = $this->env();
+        [, $stats] = $this->applyRun($env, ['currency' => 'UAH', 'files' => [['name' => 'brands.ndjson.gz']]]);
+        self::assertSame(1, $stats->errors);
+        self::assertCount(1, $env->brand->rows);
+        self::assertSame('Good', reset($env->brand->rows)['name']);
+    }
+
     public function testAppliesGoldenSnapshotInPhaseOrderWithCounts(): void
     {
         $this->stageGolden();

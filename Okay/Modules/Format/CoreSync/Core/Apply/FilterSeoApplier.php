@@ -58,6 +58,7 @@ class FilterSeoApplier
     /** @var array<string, int> href_lang => id языка сайта */
     private $languages = [];
     private $withProjection = false;
+    private $deferredProjectionWrites = false;
 
     public function __construct(
         FilterSeoCapability $capability,
@@ -80,6 +81,7 @@ class FilterSeoApplier
     public function apply(array $manifest, string $stagingDir, MapGateway $map, bool $withProjection = false): array
     {
         $this->withProjection = $withProjection;
+        $this->deferredProjectionWrites = false;
         $this->report = new FilterSeoReport();
         $this->map = $map;
         $this->site->reset();
@@ -135,6 +137,8 @@ class FilterSeoApplier
 
         return $this->report->toArray();
     }
+
+    public function hasDeferredProjectionWrites(): bool { return $this->deferredProjectionWrites; }
 
     public function lastReport(): ?FilterSeoReport
     {
@@ -352,8 +356,10 @@ class FilterSeoApplier
         $notFilterable = false;
         foreach ($conditions as $condition) {
             $featureId = $condition['feature_id'];
-            if (!$this->site->featureFilterable($featureId, $categoryId)
-                || ($requirePublished && !$this->site->publishedFeatureFilterable($featureId, $categoryId))) {
+            $candidate = $this->site->featureFilterable($featureId, $categoryId);
+            $published = !$requirePublished || $this->site->publishedFeatureFilterable($featureId, $categoryId);
+            if ($candidate && !$published) { $this->deferredProjectionWrites = true; }
+            if (!$candidate || !$published) {
                 $notFilterable = true;
                 $this->report->issue($kind, $externalId, 'feature_not_filterable', $condition['external']);
             }

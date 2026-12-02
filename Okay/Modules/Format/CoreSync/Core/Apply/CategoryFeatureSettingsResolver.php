@@ -83,6 +83,21 @@ final class CategoryFeatureSettingsResolver
         }
     }
 
+    /** Publish and finish deferred SEO together, restoring the resolver cache on rollback. */
+    public function publishAndApply(int $version, array $projection, callable $apply): void
+    {
+        $previous = $this->published;
+        try {
+            $this->store->transaction(function () use ($version, $projection, $apply): void {
+                $this->publish($version, $projection);
+                $this->withinProjection($projection, $apply);
+            });
+        } catch (\Throwable $e) {
+            $this->published = $previous;
+            throw $e;
+        }
+    }
+
     private function scope(): string
     {
         return VariantInventoryStore::scope((array) $this->settings->get(Contract::SETTINGS_KEY));

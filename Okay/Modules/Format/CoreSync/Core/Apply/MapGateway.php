@@ -3,6 +3,10 @@
 namespace Okay\Modules\Format\CoreSync\Core\Apply;
 
 use Okay\Core\Entity\Entity;
+use Okay\Core\Database;
+use Okay\Core\Config;
+use Okay\Core\QueryFactory;
+use Okay\Core\ServiceLocator;
 use Okay\Core\Languages;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
@@ -19,6 +23,7 @@ class MapGateway
 {
     /** @var mixed CoreSyncMapEntity */
     private $map;
+    private $stringLimits = [];
 
     /** @var array<string, array<string, int>> кэш external_id → local_id по типу (для FK-разрешения) */
     private $localIdCache = [];
@@ -300,6 +305,49 @@ class MapGateway
         $this->localIdCache[Contract::ENTITY_PRODUCT][$externalId] = $localId;
 
         return $final;
+    }
+
+    /** A rolled-back native repair must not leave redirected IDs in this run's cache. */
+    public function clearLocalIdCache(): void { $this->localIdCache = []; }
+
+    /** Returns a diagnostic before a long source string could be silently truncated. */
+    public function stringLengthError($entity, string $field, string $value): ?string
+    {
+        $length = mb_strlen($value, 'UTF-8');
+        if ($length <= 255 || !$entity instanceof Entity) { return null; }
+        $key = get_class($entity) . ':' . $field;
+        if (!array_key_exists($key, $this->stringLimits)) {
+            $services = ServiceLocator::getInstance();
+            $db = $services->getService(Database::class);
+            $queryFactory = $services->getService(QueryFactory::class);
+            $prefix = (string) $services->getService(Config::class)->get('db_prefix');
+            $tables = [$prefix . substr($entity::getTable(), 2)];
+            if ($entity::getLangTable() !== null && in_array($field, $entity::getLangFields(), true)) {
+                $tables[] = $prefix . substr($entity::getLangTable(), 2);
+            }
+            $query = $queryFactory->newSqlQuery();
+            $query->setStatement('SELECT MIN(CHARACTER_MAXIMUM_LENGTH) AS capacity,'
+                . " MIN(CASE WHEN DATA_TYPE IN ('tinytext','text','mediumtext','longtext','binary','varbinary')"
+                . ' THEN CHARACTER_OCTET_LENGTH ELSE NULL END) AS byte_capacity FROM information_schema.COLUMNS'
+                . ' WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (:tables) AND COLUMN_NAME = :field');
+            $query->bindValues(['tables' => $tables, 'field' => $field]);
+            if ($db->query($query) === false) {
+                throw new CoreSyncException('CoreSync apply: cannot inspect source column capacity');
+            }
+            $row = $db->result();
+            $this->stringLimits[$key] = [
+                'characters' => $row->capacity === null ? null : (int)$row->capacity,
+                'bytes' => $row->byte_capacity === null ? null : (int)$row->byte_capacity,
+            ];
+        }
+        $limit = $this->stringLimits[$key];
+        if ($limit['characters'] !== null && $length > $limit['characters']) {
+            return $field . ' length ' . $length . ' exceeds target column limit ' . $limit['characters'];
+        }
+        if ($limit['bytes'] !== null && strlen($value) > $limit['bytes']) {
+            return $field . ' byte length ' . strlen($value) . ' exceeds target column limit ' . $limit['bytes'];
+        }
+        return null;
     }
 
     /** @param mixed $entity */

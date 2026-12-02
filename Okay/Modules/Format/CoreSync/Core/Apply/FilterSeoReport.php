@@ -91,6 +91,22 @@ class FilterSeoReport
         }
     }
 
+    /** Identical snapshot replay: retain writes whose rows are unchanged in the second pass. */
+    public function retainSuccessfulPass(self $earlier): void
+    {
+        foreach ($this->counters as $file => &$counts) {
+            foreach (['created', 'updated', 'adopted'] as $outcome) {
+                if (!isset($counts[$outcome])) { continue; }
+                $carry = min($counts['unchanged'], $earlier->counters[$file][$outcome]);
+                $counts[$outcome] += $carry;
+                $counts['unchanged'] -= $carry;
+            }
+            $counts['deleted'] += $earlier->counters[$file]['deleted'];
+        }
+        unset($counts);
+        $this->retainReferenceEvents($earlier);
+    }
+
     /** @return array<string, mixed> значение stats.filter_seo */
     public function toArray(): array
     {

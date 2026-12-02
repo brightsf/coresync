@@ -23,6 +23,7 @@ use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
 use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLinkAdoptionTransaction;
+use Okay\Modules\Format\CoreSync\Core\Apply\FeatureValueAliasMerger;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLifecycleLock;
 use Okay\Modules\Format\CoreSync\Core\Apply\CurlImageDownloader;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryImageDownloader;
@@ -81,7 +82,7 @@ $useOkay421Adapter = class_exists(Okay421CategoryFeatureAdapter::class)
 return [
     CategoryFeatureSettingsStore::class => [
         'class' => CategoryFeatureSettingsStore::class,
-        'arguments' => [new SR(Database::class), new SR(QueryFactory::class)],
+        'arguments' => [new SR(Database::class), new SR(QueryFactory::class), new SR(ExtendedPdo::class), new SR(Config::class)],
     ],
     CategoryFeatureSettingsResolver::class => [
         'class' => CategoryFeatureSettingsResolver::class,
@@ -280,6 +281,11 @@ return [
             new SR(LoggerInterface::class),
         ],
     ],
+    FeatureValueAliasMerger::class => [
+        'class' => FeatureValueAliasMerger::class,
+        'arguments' => [new SR(Database::class), new SR(QueryFactory::class), new SR(ExtendedPdo::class),
+            new SR(Config::class), new SR(FilterSeoCapability::class)],
+    ],
     FeatureLinkAdoptionTransaction::class => [
         'class' => FeatureLinkAdoptionTransaction::class,
         'arguments' => [
@@ -329,6 +335,7 @@ return [
             new SR(VariantIdentifiersStore::class),
             new SR(CategoryFeatureSettingsResolver::class),
             new SR(FilterSeoSiteReader::class),
+            new SR(FeatureValueAliasMerger::class),
         ],
     ],
     ArtifactDownloader::class => [

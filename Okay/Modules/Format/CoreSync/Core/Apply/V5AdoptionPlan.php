@@ -2,7 +2,6 @@
 
 namespace Okay\Modules\Format\CoreSync\Core\Apply;
 
-use Okay\Core\Translit;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
 use Okay\Modules\Format\CoreSync\Core\FeatureLineageValidator;
 
@@ -107,6 +106,22 @@ final class V5AdoptionPlan
         ksort($events, SORT_STRING);
         $resolved->digest = hash('sha256', $this->digest . '|feature-lineage|'
             . implode('', array_map([FeatureLineageValidator::class, 'eventHash'], $events)));
+        return $resolved;
+    }
+
+    /** Derived display view for new-only, same-feature aliases approved by the receiver contract. */
+    public function withNewOptionDisplays(array $displays): self
+    {
+        if ($displays === []) { return $this; }
+        $resolved = clone $this;
+        foreach ($displays as $key => $display) {
+            if (!isset($resolved->options[$key])) { continue; }
+            $policy = $resolved->options[$key];
+            if (isset($policy['mode']) || $policy['local_id'] !== null) {
+                throw new ManifestException('fixed option cannot receive an automatic alias display');
+            }
+            $resolved->options[$key]['display'] = $display;
+        }
         return $resolved;
     }
 
@@ -420,7 +435,7 @@ final class V5AdoptionPlan
                         && $groups[$group]['target_filterable'] !== $resolution['target']))) {
                 throw new ManifestException('v5 adoption new-parent filter resolution incomplete/conflicting');
             }
-            $slug = Translit::translitAlpha($row['display']['ru']);
+            $slug = FeatureValueTranslit::fromValue($row['display']['ru']);
             if ($slug === '' || (isset($physicalNames[$slug]) && $physicalNames[$slug] !== $group)) {
                 throw new ManifestException('v5 adoption new-parent groups collide physically');
             }
@@ -458,16 +473,17 @@ final class V5AdoptionPlan
                 }
                 $physicalParent = $parentPolicy['local_id'] !== null
                     ? 'id:' . $parentPolicy['local_id'] : 'group:' . ($parentPolicy['create_group'] ?? '');
-                $physicalName = $physicalParent . ':' . Translit::translitAlpha($row['expected_source']['ru']);
+                $physicalName = $physicalParent . ':' . FeatureValueTranslit::fromValue($row['expected_source']['ru']);
                 if (substr($physicalName, -1) === ':') {
                     throw new ManifestException('v5 adoption shared new-option translit empty');
                 }
                 $owner = 'shared:' . $row['share_create_group'];
                 if (isset($physicalCreateSlots[$physicalName])
-                    && $physicalCreateSlots[$physicalName] !== $owner) {
+                    && $physicalCreateSlots[$physicalName]['owner'] !== $owner
+                    && $physicalCreateSlots[$physicalName]['parent'] !== $parent) {
                     throw new ManifestException('v5 adoption new-option groups collide physically');
                 }
-                $physicalCreateSlots[$physicalName] = $owner;
+                $physicalCreateSlots[$physicalName] = ['owner' => $owner, 'parent' => $parent];
                 $meaning = [$row['expected_source'], $row['display'], $physicalParent,
                     $parentPolicy['expected_source'], $parentPolicy['display']];
                 $group = $row['share_create_group'];
@@ -500,13 +516,14 @@ final class V5AdoptionPlan
             if ($parentPolicy !== null) {
                 $physicalParent = $parentPolicy['local_id'] !== null
                     ? 'id:' . $parentPolicy['local_id'] : 'group:' . $parentPolicy['create_group'];
-                $physicalName = $physicalParent . ':' . Translit::translitAlpha($sourceRu);
+                $physicalName = $physicalParent . ':' . FeatureValueTranslit::fromValue($sourceRu);
                 $owner = 'legacy:' . $group;
                 if (isset($physicalCreateSlots[$physicalName])
-                    && $physicalCreateSlots[$physicalName] !== $owner) {
+                    && $physicalCreateSlots[$physicalName]['owner'] !== $owner
+                    && $physicalCreateSlots[$physicalName]['parent'] !== $parent) {
                     throw new ManifestException('v5 adoption new-option groups collide physically');
                 }
-                $physicalCreateSlots[$physicalName] = $owner;
+                $physicalCreateSlots[$physicalName] = ['owner' => $owner, 'parent' => $parent];
             }
         }
         foreach ($groups as $token => $group) {

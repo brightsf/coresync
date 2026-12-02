@@ -3,7 +3,6 @@
 namespace Okay\Modules\Format\CoreSync\Core\Apply;
 
 use Okay\Core\Languages;
-use Okay\Core\Translit;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\FeatureLifecycleConflict;
@@ -189,7 +188,7 @@ final class FeatureLineageResolver
         if ($sourcePolicy !== null && isset($sourcePolicy['create_group'])) {
             $members = $plan->parentCreateGroups()[$sourcePolicy['create_group']];
             if ((string) $local->external_id !== $members[0]
-                || (string) $local->url !== Translit::translitAlpha($sourcePolicy['display']['ru'])) {
+                || (string) $local->url !== FeatureValueTranslit::fromValue($sourcePolicy['display']['ru'])) {
                 throw $this->conflict($event, 'historical create group identity drift');
             }
             foreach ($this->map->findByLocalId(Contract::ENTITY_FEATURE, $localId) as $owner) {
@@ -236,7 +235,7 @@ final class FeatureLineageResolver
             if (isset($policy['create_group'])) {
                 $members = $plan->parentCreateGroups()[$policy['create_group']];
                 if ($members[0] === (string) $local->external_id
-                    && Translit::translitAlpha($policy['display']['ru']) === (string) $local->url) {
+                    && FeatureValueTranslit::fromValue($policy['display']['ru']) === (string) $local->url) {
                     return true;
                 }
             }

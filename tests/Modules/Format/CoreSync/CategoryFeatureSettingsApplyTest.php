@@ -328,8 +328,53 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         self::assertSame(2, $store->writes);
     }
 
+    public function testCleanFirstFullCreatesLandingWithoutNativeRelations(): void
+    {
+        [$env, $resolver, $store] = $this->environment();
+        $api = new FakeSeoFilterExchangeApi();
+        $features = $this->createMock(FeaturesEntity::class);
+        $features->method('findOne')->willReturn((object)['visible'=>1, 'in_filter'=>0]);
+        $empty = new class { public function find(array $filter): array { return []; } };
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->willReturnCallback(static function(string $class) use($features,$empty) { return $class===FeaturesEntity::class?$features:$empty; });
+        $languages = $this->createMock(ProductContentLanguageCatalog::class);
+        $languages->method('localIdsByHrefLang')->willReturn(['ru'=>1,'uk'=>2]);
+        $site = new FilterSeoSiteReader($factory,$languages,$resolver);
+        $capability = $this->createMock(FilterSeoCapability::class);
+        $capability->method('api')->willReturnCallback(static function()use($api,$env) {
+            $feature = (int)$env->map->findOne(['entity_type'=>'feature','external_id'=>'45'])->local_id;
+            $key=['entity_type'=>Contract::ENTITY_FEATURE_VALUE,'external_id'=>'45:9011'];
+            if (!$env->map->findOne($key)) {
+                $valueId=$env->fv->add(['feature_id'=>$feature,'value'=>'Steel']);
+                $env->map->add($key+['local_id'=>$valueId,'applied_hash'=>'fixture']);
+            }
+            return $api;
+        });
+        $this->setSeoFixtures($env->applier,['filterSeoApplier'=>new FilterSeoApplier($capability,$site),'categoryFeatureSite'=>$site]);
+        $rule=['feature_external_id'=>'45','position'=>0,'show_in_filter'=>true,'show_in_preview'=>false];
+        $full=$this->full(['12'=>[$rule]]);
+        $full['filter_seo']=['version'=>'1.0.0'];
+        $row=json_decode(explode("\n",gzdecode(file_get_contents(__DIR__.'/fixtures/golden-filter-seo/full/filter-landings.ndjson.gz')))[0],true);
+        $row['external_id']='41';$row['data']['category_external_id']='12';$row['data']['brand_external_id']=null;
+        $row['data']['redirect_from']=[];$row['data']['slug']='first-full-landing';
+        $row['data']['conditions'][0]['feature_external_id']='45';
+        $row['hash']=FilterSeoRowValidator::canonicalHash($row['data']);
+        $full['files'][]=$this->writeArchive('filter-landings.ndjson.gz',[json_encode($row,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES)]);
+        $full['files'][]=$this->writeArchive('filter-meta.ndjson.gz',[]);
+        [$status,$stats]=$this->runApply($env,$full);
+        self::assertSame(Contract::STATUS_APPLIED,$status);
+        self::assertSame(1,$stats->filterSeo['landings']['created']);
+        self::assertTrue($api->landingByExternal('41')['visible']);
+        self::assertSame(1,$store->writes);
+        self::assertSame(0,$stats->filterSeo['landings']['skipped']);
+        [$status,$retry]=$this->runApply($env,$full);
+        self::assertSame(Contract::STATUS_APPLIED,$status);
+        self::assertSame(1,$retry->filterSeo['landings']['unchanged']);
+        self::assertSame(1,$store->writes);
+    }
+
     /** @dataProvider projectionOutcomes */
-    public function testProjectionDefersLandingsUntilTheFacetIsPublished(bool $hold): void
+    public function testProjectionAppliesNewLandingsInSameFullUnlessHeld(bool $hold): void
     {
         [$env, $resolver, $store] = $this->environment();
         $rule = ['feature_external_id' => '45', 'position' => 0, 'show_in_filter' => true, 'show_in_preview' => false];
@@ -422,6 +467,22 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
         $next['files'][] = $this->writeArchive('filter-meta.ndjson.gz', []);
         [$status, $stats] = $this->runApply($env, $next);
         self::assertSame(Contract::STATUS_APPLIED, $status);
+        if (!$hold) {
+            self::assertSame(4, $stats->filterSeo['landings']['received']);
+            self::assertSame(1, $stats->filterSeo['landings']['updated']);
+            self::assertSame(2, $stats->filterSeo['landings']['created']);
+            self::assertSame(1, $stats->filterSeo['landings']['adopted']);
+            self::assertTrue($api->landingByExternal('46')['visible']);
+            self::assertSame('42', $api->getLanding($adopted)['external_id']);
+            self::assertSame(2, $store->writes);
+            self::assertTrue($resolver->active()[2][0]['show_in_filter']);
+            $next['snapshot_version']++;
+            [$status, $retry] = $this->runApply($env, $next);
+            self::assertSame(Contract::STATUS_APPLIED, $status);
+            self::assertSame(0, $retry->filterSeo['landings']['created']);
+            self::assertSame(0, $retry->filterSeo['landings']['adopted']);
+            return;
+        }
         self::assertNull($api->landingByExternal('46'));
         self::assertSame($original, $api->getLanding($adopted));
         self::assertNotContains('saveLanding:' . $adopted, $api->writes);
@@ -456,17 +517,6 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
             return;
         }
 
-        self::assertNull($stats->categoryFeatureSettings);
-        self::assertSame(2, $stats->filterSeo['landings']['skipped']);
-        self::assertSame(2, $store->writes);
-        self::assertTrue($resolver->active()[2][0]['show_in_filter']);
-        $next['snapshot_version']++;
-        [$status, $retry] = $this->runApply($env, $next);
-        self::assertSame(Contract::STATUS_APPLIED, $status);
-        self::assertSame(1, $retry->filterSeo['landings']['created']);
-        self::assertSame(1, $retry->filterSeo['landings']['adopted']);
-        self::assertTrue($api->landingByExternal('46')['visible']);
-        self::assertSame('42', $api->getLanding($adopted)['external_id']);
     }
 
     public function projectionOutcomes(): array
@@ -738,6 +788,13 @@ final class CategoryFeatureSettingsApplyTest extends TestCase
 
             public function __construct()
             {
+            }
+
+            public function transaction(callable $apply): void
+            {
+                $before = $this->data; $writes = $this->writes;
+                try { $apply(); }
+                catch (\Throwable $e) { $this->data = $before; $this->writes = $writes; throw $e; }
             }
 
             public function generation(string $scope): ?array

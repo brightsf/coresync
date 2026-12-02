@@ -282,6 +282,55 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertSame([], $reader->visibleManualLandingSets(5));
     }
 
+    public function testDeferredSeoAndGenerationCommitOrRollbackTogetherOnNativeMysql(): void
+    {
+        $this->pdo()->exec('CREATE TABLE ok_format__coresync_category_feature_settings (scope_key varchar(64) PRIMARY KEY,snapshot_version bigint,projection longtext) ENGINE=InnoDB');
+        $this->pdo()->exec('CREATE TABLE ok_format__coresync_map (id int AUTO_INCREMENT PRIMARY KEY,external_id varchar(64),local_id int) ENGINE=InnoDB');
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->willReturnMap([
+            [CategoryFeatureSettingsResolver::ENABLED, '1'], [CategoryFeatureSettingsResolver::READY, '1'],
+            [Contract::SETTINGS_KEY, ['source_instance' => 'test', 'channel_code' => '10']],
+        ]);
+        $store = new CategoryFeatureSettingsStore(OkayDatabase::service(\Okay\Core\Database::class),
+            OkayDatabase::service(\Okay\Core\QueryFactory::class), OkayDatabase::service(\Aura\Sql\ExtendedPdo::class),
+            OkayDatabase::service(\Okay\Core\Config::class));
+        $resolver = new CategoryFeatureSettingsResolver($settings, $store);
+        $resolver->publish(1, []);
+        $candidate = [4 => [['feature_id' => 8, 'show_in_filter' => true]]];
+        $write = function (): void {
+            $id = $this->seedManualLanding(['url' => 'atomic-first-full', 'external_id' => '77',
+                'conditions' => [['feature_id' => 8, 'value_ids' => [50]]]]);
+            $query = OkayDatabase::service(\Okay\Core\QueryFactory::class)->newSqlQuery();
+            $query->setStatement("INSERT INTO __format__coresync_map (external_id,local_id) VALUES ('77',:id)");
+            $query->bindValue('id',$id);
+            self::assertTrue(OkayDatabase::service(\Okay\Core\Database::class)->query($query));
+        };
+        try {
+            $resolver->publishAndApply(2, $candidate, function () use ($write): void {
+                $write(); throw new \RuntimeException('injected final SEO failure');
+            });
+            self::fail('The failed final pass must roll back');
+        } catch (\RuntimeException $error) { self::assertSame('injected final SEO failure', $error->getMessage()); }
+        self::assertSame([], $resolver->active());
+        self::assertSame(1, (int)$this->pdo()->query('SELECT snapshot_version FROM ok_format__coresync_category_feature_settings')->fetchColumn());
+        self::assertNull($this->api()->findLandingByUrl('atomic-first-full'));
+        self::assertSame(0, $this->countRows('SELECT COUNT(*) FROM ok_format__coresync_map'));
+        $resolver->publishAndApply(2, $candidate, $write);
+        self::assertSame($candidate, $resolver->active());
+        self::assertNotNull($this->api()->findLandingByUrl('atomic-first-full'));
+        self::assertSame(1, $this->countRows('SELECT COUNT(*) FROM ok_format__coresync_map'));
+        $this->pdo()->exec('ALTER TABLE ok_format__coresync_map ENGINE=MyISAM');
+        $called = false;
+        try {
+            $resolver->publishAndApply(3, [], function () use (&$called): void { $called = true; });
+            self::fail('Nontransactional ownership must fail before writes');
+        } catch (\Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException $error) {
+            self::assertStringContainsString('InnoDB', $error->getMessage());
+        }
+        self::assertFalse($called);
+        self::assertSame($candidate, $resolver->active());
+    }
+
     private function seedManualLanding(array $overrides = []): int
     {
         return $this->api()->saveLanding(null, array_replace([

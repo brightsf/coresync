@@ -85,6 +85,11 @@ class Applier
     private $featureV5Validator;
     /** @var array<string, array<string, mixed>> validated v5 feature rows */
     private $v5Features = [];
+    private $v5RejectedFeatures = [];
+    private $v5RejectedOptions = [];
+    private $v5OptionAliases = [];
+    private $v5AliasRecords = [];
+    private $v5AliasOriginalDisplays = [];
     /** @var array<string, int> preflighted existing feature id, or zero for create */
     private $v5FeaturePlan = [];
     /** @var array<string, int> preflighted existing option id, or zero for create */
@@ -194,6 +199,7 @@ class Applier
     private $variantIdentifiersStore;
     private $categoryFeatureSettings;
     private $categoryFeatureSite;
+    private $featureValueAliasMerger;
     private $inventoryVariantProducts = [];
     private $snapshotVariantIds = [];
     /** @var bool манифест V5 full/price_stock несёт variant_old_price 1.0.0: строки вариантов могут нести old_price */
@@ -223,7 +229,8 @@ class Applier
         ?FilterSeoApplier $filterSeoApplier = null,
         ?VariantIdentifiersStore $variantIdentifiersStore = null,
         ?CategoryFeatureSettingsResolver $categoryFeatureSettings = null,
-        ?FilterSeoSiteReader $categoryFeatureSite = null
+        ?FilterSeoSiteReader $categoryFeatureSite = null,
+        ?FeatureValueAliasMerger $featureValueAliasMerger = null
     ) {
         $this->filterSeoApplier = $filterSeoApplier;
         if ($mediaPreview !== null
@@ -239,6 +246,7 @@ class Applier
         $this->variantIdentifiersStore = $variantIdentifiersStore;
         $this->categoryFeatureSettings = $categoryFeatureSettings;
         $this->categoryFeatureSite = $categoryFeatureSite;
+        $this->featureValueAliasMerger = $featureValueAliasMerger;
         $this->featureLinkAdoptionTransaction = $featureLinkAdoptionTransaction ?? $previewLifecycle;
         $this->featureLifecycleLock = $featureLifecycleLock ?? $previewLifecycle;
         $this->entityFactory = $entityFactory;
@@ -279,6 +287,11 @@ class Applier
         // Полный проход капа тика не знает: новая версия/force-reapply переигрывают и исчерпанный хвост.
         $this->imageTickRetryCap = null;
         $this->v5Features = [];
+        $this->v5RejectedFeatures = [];
+        $this->v5RejectedOptions = [];
+        $this->v5OptionAliases = [];
+        $this->v5AliasRecords = [];
+        $this->v5AliasOriginalDisplays = [];
         $this->v5FeaturePlan = [];
         $this->v5OptionPlan = [];
         $this->v5OptionCanonical = [];
@@ -418,6 +431,16 @@ class Applier
                 return $status;
             }
 
+            if ($this->schemaMajor === 5 && $this->featureValueAliasMerger !== null) {
+                if ($isCancelled()) { return Contract::STATUS_CANCELLED; }
+                $repaired = $this->featureValueAliasMerger->merge(
+                    FeatureValueAliasMergePlan::build($this->v5OptionAliases, [$this->map,'localId']), $this->map
+                );
+                $this->deferAliasRepairGroups($this->featureValueAliasMerger->skippedGroups());
+                foreach ($this->featureValueAliasMerger->warnings() as $warning) { $this->warning($warning); }
+                if ($repaired > 0) { $this->info('CoreSync alias repair: merged groups ' . $repaired); }
+            }
+
             $this->reserveFeatureLineageEvents($lineageJournal);
             $status = $this->applyFull($manifest, $stagingDir, $checkpoints, $isCancelled, $stats, $projection);
             if ($status === Contract::STATUS_APPLIED) {
@@ -425,13 +448,27 @@ class Applier
             }
             $this->finishProductDocumentStore($status, $stats);
 
+            $deferredSeoReport = null;
             if ($projection !== null) {
                 if ($status === Contract::STATUS_APPLIED) {
                     if ($isCancelled()) {
                         $status = Contract::STATUS_CANCELLED;
                     } else {
                         try {
-                            $this->categoryFeatureSettings->publish((int) $manifest['snapshot_version'], $projection);
+                            if ($this->filterSeoApplier !== null && $this->filterSeoApplier->hasDeferredProjectionWrites()) {
+                                $deferredSeoReport = $this->filterSeoApplier->lastReport();
+                                $this->categoryFeatureSettings->publishAndApply((int)$manifest['snapshot_version'], $projection,
+                                    function () use ($manifest, $stagingDir, $stats, $deferredSeoReport): void {
+                                        $this->applyFilterSeo($manifest, $stagingDir, $stats, true);
+                                        $latest = $this->filterSeoApplier->lastReport();
+                                        if ($latest !== null && $deferredSeoReport !== null) {
+                                            $latest->retainSuccessfulPass($deferredSeoReport);
+                                            $stats->filterSeo = $latest->toArray();
+                                        }
+                                    });
+                            } else {
+                                $this->categoryFeatureSettings->publish((int)$manifest['snapshot_version'], $projection);
+                            }
 
                             return $status;
                         } catch (\Throwable $e) {
@@ -439,7 +476,7 @@ class Applier
                         }
                     }
                 }
-                $this->reapplyFilterSeo($manifest, $stagingDir, $stats);
+                $this->reapplyFilterSeo($manifest, $stagingDir, $stats, $deferredSeoReport);
             }
 
             return $status;
@@ -1153,7 +1190,7 @@ class Applier
             if ($lifecycle && $active === []) { continue; }
             $canonical = $members[0];
             $policy = $this->v5AdoptionPlan->parent($canonical);
-            $slug = Translit::translitAlpha($policy['display']['ru']);
+            $slug = FeatureValueTranslit::fromValue($policy['display']['ru']);
             if ($slug === '') { throw new ManifestException('v5 adoption new-parent URL empty'); }
             if (isset($reservedUrls[$slug])) {
                 throw new ManifestException('v5 adoption new-parent groups share physical URL');
@@ -1223,8 +1260,108 @@ class Applier
     }
 
     /** Read-only default-language resolution; a single conflict aborts before apply writes anything. */
+    private function prepareV5OptionAliases(): void
+    {
+        $displays = [];
+        foreach ($this->v5Features as $featureId => $feature) {
+            if (strpos((string)$featureId, 'attr-') === 0) { continue; }
+            $excluded = [];
+            foreach ($feature['data']['option_records'] as $option) {
+                $policy = $this->v5AdoptionPlan !== null
+                    ? $this->v5AdoptionPlan->option($featureId . ':' . $option['external_id']) : null;
+                if ($policy !== null && (isset($policy['mode']) || $policy['local_id'] !== null)) {
+                    $excluded[] = $option['external_id'];
+                } elseif ($policy !== null && !isset($this->v5AliasOriginalDisplays[$featureId . ':' . $option['external_id']])) {
+                    $this->v5AliasOriginalDisplays[$featureId . ':' . $option['external_id']] = $policy['display'];
+                }
+            }
+            $records = FeatureOptionAliases::canonicalRecords($feature['data']['option_records'], $excluded);
+            $activeGroups = [];
+            foreach ($records as $id => $record) {
+                $key = $featureId . ':' . $id;
+                if (isset($this->v5RequiredOptionKeys[$key]) || $this->map->find(Contract::ENTITY_FEATURE_VALUE, $key) !== null) {
+                    $activeGroups[$record['external_id']] = true;
+                }
+            }
+            foreach ($records as $id => $record) {
+                if (!isset($activeGroups[$record['external_id']])) { continue; }
+                $key = $featureId . ':' . $id;
+                $canonical = $featureId . ':' . $record['external_id'];
+                $this->v5OptionAliases[$key] = $canonical;
+                $this->v5AliasRecords[$key] = $record;
+                $this->v5RequiredOptionKeys[$canonical] = true;
+                $this->v5RequiredOptionKeys[$key] = true;
+                $canonicalPolicy = $this->v5AdoptionPlan !== null ? $this->v5AdoptionPlan->option($canonical) : null;
+                $display = $canonicalPolicy['display'] ?? array_column($record['translations'], 'value', 'language');
+                $displays[$key] = $display;
+            }
+        }
+        if ($this->v5AdoptionPlan !== null) {
+            $this->v5AdoptionPlan = $this->v5AdoptionPlan->withNewOptionDisplays($displays);
+        }
+    }
+
+    /** Unsupported foreign schemas retain existing source owners so a later supported FULL can repair them. */
+    private function deferAliasRepairGroups(array $groups): void
+    {
+        $displays=[];
+        foreach ($groups as $group) {
+            foreach ($group['owner_keys'] as $key) {
+                $row=$this->map->find(Contract::ENTITY_FEATURE_VALUE,$key);
+                if ($row===null) { continue; }
+                $this->v5OptionPlan[$key]=(int)$row->local_id;
+                $this->v5OptionCanonical[$key]=$key;
+                unset($this->v5OptionAliases[$key],$this->v5AliasRecords[$key]);
+                if (isset($this->v5AliasOriginalDisplays[$key])) { $displays[$key]=$this->v5AliasOriginalDisplays[$key]; }
+            }
+        }
+        if ($this->v5AdoptionPlan!==null && $displays!==[]) {
+            $this->v5AdoptionPlan=$this->v5AdoptionPlan->withNewOptionDisplays($displays);
+        }
+    }
+
+    private function automaticAliasDisplayCurrent(string $key,int $valueId): bool
+    {
+        if (!isset($this->v5AliasRecords[$key])) { return true; }
+        $policy=$this->v5AdoptionPlan!==null?$this->v5AdoptionPlan->option($key):null;
+        $labels=$policy['display']??array_column($this->v5AliasRecords[$key]['translations'],'value','language');
+        return $this->policyTargetDisplayCurrent($this->featuresValuesEntity,$valueId,'value',$labels);
+    }
+
+    private function sameV5TokenAlias(string $a, string $b): bool
+    {
+        return isset($this->v5OptionAliases[$a], $this->v5OptionAliases[$b])
+            && $this->v5OptionAliases[$a] === $this->v5OptionAliases[$b];
+    }
+
     private function preflightV5Ownership(): void
     {
+        $this->prepareV5OptionAliases();
+        foreach ($this->v5Features as &$feature) {
+            if (!isset($feature['data']['option_records'])) { continue; }
+            usort($feature['data']['option_records'], static function (array $a, array $b): int {
+                return strlen($a['external_id']) <=> strlen($b['external_id'])
+                    ?: strcmp($a['external_id'], $b['external_id']);
+            });
+        }
+        unset($feature);
+        foreach ($this->v5Features as $external => $feature) {
+            $parentPolicy = $this->v5AdoptionPlan !== null ? $this->v5AdoptionPlan->parent((string)$external) : null;
+            foreach ($this->v5EffectiveParentDisplay($feature, $parentPolicy) as $label) {
+                $error = $this->map->stringLengthError($this->featuresEntity, 'name', $label);
+                if ($error !== null) { $this->v5RejectedFeatures[$external] = $error; }
+            }
+            foreach ($feature['data']['option_records'] as $option) {
+                $key = $external . ':' . $option['external_id'];
+                $policy = $this->v5AdoptionPlan !== null ? $this->v5AdoptionPlan->option($key) : null;
+                $labels = $policy['display'] ?? array_column($option['translations'], 'value', 'language');
+                if ($policy !== null && isset($policy['mode']) && !isset($policy['display'])) { continue; }
+                foreach ($labels as $label) {
+                    $error = $this->map->stringLengthError($this->featuresValuesEntity, 'value', $label);
+                    if ($error !== null) { $this->v5RejectedOptions[$key] = $error; }
+                }
+            }
+        }
         $this->v5FeaturePlan = [];
         $this->v5OptionPlan = [];
         $this->v5OptionCanonical = [];
@@ -1258,7 +1395,7 @@ class Applier
                 if ($policy !== null && ($policy['mode'] ?? null) === 'preserve_existing_equivalent_set') {
                     continue;
                 }
-                $fingerprint = $this->v5OptionFingerprint($option);
+                $fingerprint = $this->v5OptionFingerprint($this->v5AliasRecords[$key] ?? $option);
                 if ($policy !== null) {
                     $fingerprint = hash('sha256', json_encode(
                         [$policy['display']['ru'], $policy['display']], JSON_UNESCAPED_UNICODE
@@ -1316,7 +1453,7 @@ class Applier
                     $rows = $this->exactV5Rows($this->featuresEntity, ['name'=>$name], 'name', $name);
                     if ($this->v5AdoptionPlan !== null && $this->v5AdoptionPlan->featureLifecycle()
                         && ($rows !== [] || $this->map->findEntityRows(
-                            $this->featuresEntity, ['url'=>Translit::translitAlpha($name)]
+                            $this->featuresEntity, ['url'=>FeatureValueTranslit::fromValue($name)]
                         ) !== [])) {
                         throw new ManifestException('feature v5 new source has an unreviewed local field collision: '
                             . $featureExternal);
@@ -1333,7 +1470,7 @@ class Applier
                 }
                 if ($featureId === 0) {
                     $name = $parentPolicy !== null ? $parentPolicy['display']['ru'] : $line['data']['name'];
-                    $slug = Translit::translitAlpha($name);
+                    $slug = FeatureValueTranslit::fromValue($name);
                     $owner = $parentPolicy['create_group'] ?? (string) $featureExternal;
                     if ($slug === '' || (isset($reservedParentCreates[$slug])
                         && $reservedParentCreates[$slug] !== $owner)) {
@@ -1397,6 +1534,7 @@ class Applier
                         if ($valueId > 0) {
                             if ($optionPolicy === null && $this->v5AdoptionPlan !== null
                                 && $this->v5AdoptionPlan->featureLifecycle()
+                                && !isset($this->v5OptionAliases[$key])
                                 && !$this->policyTargetDisplayCurrent($this->featuresValuesEntity, $valueId, 'value',
                                     $this->v5SourceOptionLabels($line, (string) $option['external_id']))) {
                                 throw new ManifestException('feature v5 new option collides with a different bilingual value: ' . $key);
@@ -1411,10 +1549,21 @@ class Applier
                                 }
                             }
                         }
-                        if ($valueId === 0 && $this->map->findEntityRows($this->featuresValuesEntity, [
-                            'feature_id'=>$featureId, 'translit'=>Translit::translitAlpha($option['value'])
-                        ]) !== []) {
-                            throw new ManifestException('feature v5 option translit collision');
+                        if ($valueId === 0) {
+                            $tokenRows = $this->map->findEntityRows($this->featuresValuesEntity, [
+                                'feature_id'=>$featureId, 'translit'=>FeatureValueTranslit::fromValue($option['value'])
+                            ]);
+                            if ($tokenRows !== []) {
+                                if (!isset($this->v5OptionAliases[$key])) {
+                                    throw new ManifestException('feature v5 option translit collision');
+                                }
+                                $valueId = (int)$tokenRows[0]->id;
+                                foreach ($this->map->findByLocalId(Contract::ENTITY_FEATURE_VALUE, $valueId) as $owner) {
+                                    if (!$this->sameV5TokenAlias($key, (string)$owner->external_id)) {
+                                        throw new ManifestException('feature v5 alias token has incompatible owner');
+                                    }
+                                }
+                            }
                         }
                     } else {
                         $valueId = 0;
@@ -1427,13 +1576,15 @@ class Applier
                     if ($valueId === 0) {
                         $parentIdentity = $featureId > 0 ? 'id:' . $featureId
                             : 'new:' . ($parentPolicy['create_group'] ?? (string) $featureExternal);
-                        $slug = Translit::translitAlpha((string) $option['value']);
+                        $slug = FeatureValueTranslit::fromValue((string) $option['value']);
                         $physicalKey = $parentIdentity . ':' . $slug;
                         $groupOwner = $optionPolicy !== null
                             ? $this->v5NewOptionGroupIdentity($optionPolicy) : null;
                         $owner = $groupOwner ?? ('default:' . (string) $featureExternal . ':' . $fingerprints[$key]);
                         if ($slug === '' || (isset($reservedOptionCreates[$physicalKey])
                             && $reservedOptionCreates[$physicalKey]['owner'] !== $owner
+                            && !(isset($this->v5OptionAliases[$key])
+                                && $reservedOptionCreates[$physicalKey]['source_parent'] === (string)$featureExternal)
                             && !(strpos($reservedOptionCreates[$physicalKey]['owner'], 'default:') === 0
                                 && $groupOwner === null
                                 && $reservedOptionCreates[$physicalKey]['source_parent'] === (string) $featureExternal))) {
@@ -1450,7 +1601,10 @@ class Applier
                             ? 'shared:' . $optionPolicy['share_create_group'] : (string) $featureExternal;
                         if (isset($groupLocalIds[$scope][$fingerprints[$key]])
                             && $groupLocalIds[$scope][$fingerprints[$key]] !== $valueId) {
-                            throw new ManifestException('feature v5 equivalent aliases point at different local values');
+                            if (!isset($this->v5OptionAliases[$key])) {
+                                throw new ManifestException('feature v5 equivalent aliases point at different local values');
+                            }
+                            $valueId = $groupLocalIds[$scope][$fingerprints[$key]];
                         }
                         $groupLocalIds[$scope][$fingerprints[$key]] = $valueId;
                     }
@@ -1563,10 +1717,10 @@ class Applier
                 if ((string) $option['value'] !== $policy['expected_source']['ru']) {
                     throw new ManifestException('v5 adoption new-option source base/RU differs');
                 }
-                $slug = Translit::translitAlpha($option['value']);
+                $slug = FeatureValueTranslit::fromValue($option['value']);
                 if ($slug === '') { throw new ManifestException('v5 adoption new-option translit empty'); }
                 if (isset($groupBySlug[$parent][$slug])
-                    && $groupBySlug[$parent][$slug] !== $group) {
+                    && $groupBySlug[$parent][$slug] !== $group && !isset($this->v5OptionAliases[$key])) {
                     throw new ManifestException('v5 adoption new-option groups share translit');
                 }
                 $groupBySlug[$parent][$slug] = $group;
@@ -1582,11 +1736,11 @@ class Applier
             if (!isset($groupBySlug[$parent])) { continue; }
             foreach ($this->v5Features[$parent]['data']['option_records'] as $option) {
                 if ((string) $option['external_id'] !== $optionId) { continue; }
-                $slug = Translit::translitAlpha($option['value']);
+                $slug = FeatureValueTranslit::fromValue($option['value']);
                 if (isset($groupBySlug[$parent][$slug])) {
                     $policy = $this->v5AdoptionPlan->option($key);
-                    if ($policy === null
-                        || $this->v5NewOptionGroupIdentity($policy) !== $groupBySlug[$parent][$slug]) {
+                    if (!isset($this->v5OptionAliases[$key]) && ($policy === null
+                        || $this->v5NewOptionGroupIdentity($policy) !== $groupBySlug[$parent][$slug])) {
                         throw new ManifestException('v5 adoption unlisted source option shares new-option translit');
                     }
                 }
@@ -1601,10 +1755,10 @@ class Applier
         if ($valueId === 0) { return; }
         $row = $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$valueId]);
         if ($row === false || (int) ($row->feature_id ?? 0) !== $featureId
-            || (string) ($row->translit ?? '') !== Translit::translitAlpha($policy['display']['ru'])) {
+            || (string) ($row->translit ?? '') !== FeatureValueTranslit::fromValue($policy['display']['ru'])) {
             throw new ManifestException('v5 adoption new-option physical target drift');
         }
-        if (!$this->policyTargetDisplayCurrent(
+        if (!isset($this->v5OptionAliases[$policy['key']]) && !$this->policyTargetDisplayCurrent(
             $this->featuresValuesEntity, $valueId, 'value', $policy['display']
         )) {
             throw new ManifestException('v5 adoption new-option target label drift');
@@ -1615,7 +1769,8 @@ class Applier
             $ownerKey = (string) $owner->external_id;
             $alias = $this->v5AdoptionPlan->option($ownerKey);
             $group = $this->v5NewOptionGroupIdentity($policy);
-            if ($alias === null || $this->v5NewOptionGroupIdentity($alias) !== $group) {
+            if (!$this->sameV5TokenAlias($policy['key'], $ownerKey)
+                && ($alias === null || $this->v5NewOptionGroupIdentity($alias) !== $group)) {
                 throw new ManifestException('v5 adoption new-option has unlisted owner');
             }
         }
@@ -1652,7 +1807,9 @@ class Applier
             if ($physicalId < 1) { continue; }
             list($parentId, $optionId) = explode(':', (string) $key, 2);
             $display = $policy !== null ? $policy['display']
-                : $this->v5SourceOptionLabels($this->v5Features[$parentId], $optionId);
+                : (isset($this->v5AliasRecords[$key])
+                    ? array_column($this->v5AliasRecords[$key]['translations'], 'value', 'language')
+                    : $this->v5SourceOptionLabels($this->v5Features[$parentId], $optionId));
             $this->assertPolicySharedDisplay($valueDisplays, $physicalId, $display);
         }
     }
@@ -2156,9 +2313,9 @@ class Applier
     }
 
     /** Re-evaluate the same SEO snapshot after the candidate context has been cleared. */
-    private function reapplyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats): void
+    private function reapplyFilterSeo(array $manifest, string $stagingDir, ApplyStats $stats, ?FilterSeoReport $retained = null): void
     {
-        $earlier = $stats->filterSeo !== null ? $this->filterSeoApplier->lastReport() : null;
+        $earlier = $retained ?? ($stats->filterSeo !== null ? $this->filterSeoApplier->lastReport() : null);
         $stats->filterSeo = null;
         $this->applyFilterSeo($manifest, $stagingDir, $stats);
         if ($earlier !== null) {
@@ -3390,6 +3547,12 @@ class Applier
             $data = (array) $line['data'];
         }
 
+        $sourceRows = Contract::isSnapshotStructuralV2Plus($this->schemaMajor)
+            ? array_values($this->v2TranslationWrites($data['translations'])) : [$data];
+        if (!$this->storageRowsFit($this->categoriesEntity, $sourceRows, $stats, 'category', $externalId)) {
+            return 'done';
+        }
+
         $identity = $this->prepareDictionaryMapForApply(
             Contract::ENTITY_CATEGORY,
             $externalId,
@@ -3477,6 +3640,11 @@ class Applier
         }
 
         if ($decision === Contract::MAP_CREATE) {
+            if ($slug === '') {
+                $writes = $this->schemaMajor === 1 ? [$fields] : $this->v2TranslationWrites($data['translations']);
+                $first = reset($writes);
+                if (!$this->generatedUrlFits((string)($first['name'] ?? ''), $stats, 'category', $externalId)) { return 'done'; }
+            }
             if (Contract::isSnapshotStructuralV2Plus($this->schemaMajor)) {
                 $localId = $this->createV2Category($fields, (array) $data['translations']);
             } else {
@@ -3650,6 +3818,14 @@ class Applier
         $hash = (string) $line['hash'];
         $data = (array) $line['data'];
 
+        $slug = (string) ($data['slug'] ?? '');
+        $error = strlen($slug) > 255 ? 'slug exceeds 255 bytes'
+            : $this->map->stringLengthError($this->brandsEntity, 'name', (string) ($data['name'] ?? ''));
+        if ($error !== null) {
+            $this->rejectStorageRow($stats, 'brand', $externalId, $error);
+            return;
+        }
+
         $identity = $this->prepareDictionaryMapForApply(
             Contract::ENTITY_BRAND,
             $externalId,
@@ -3708,6 +3884,7 @@ class Applier
         }
 
         if ($decision === Contract::MAP_CREATE) {
+            if ($slug === '' && !$this->generatedUrlFits($fields['name'], $stats, 'brand', $externalId)) { return; }
             $localId = (int) $this->brandsEntity->add($fields);
             if (!$this->urlMatches($this->brandsEntity, $localId, $slug)) {
                 $this->slugMutationError('brand', $externalId, $slug, $stats);
@@ -3732,6 +3909,40 @@ class Applier
     }
 
     // ---------------------------------------------------------------- features
+
+    private function generatedUrlFits(string $name, ApplyStats $stats, string $type, string $external): bool
+    {
+        $url = preg_replace('/[\s]+/ui', '', str_replace('.', '', Translit::translit($name)));
+        if (strlen($url) <= 255) { return true; }
+        $this->rejectStorageRow($stats, $type, $external, 'generated url exceeds 255 bytes; provide a bounded slug');
+        return false;
+    }
+
+    private function storageRowsFit($entity, array $rows, ApplyStats $stats, string $type, string $external): bool
+    {
+        $columns = [
+            'seo_title' => 'meta_title', 'seo_description' => 'meta_description',
+            'seo_keywords' => 'meta_keywords', 'annotation_html' => 'annotation',
+            'description_html' => 'description',
+        ];
+        foreach ($rows as $fields) {
+            foreach ($fields as $field => $value) {
+                if (!is_string($value)) { continue; }
+                $error = $this->map->stringLengthError($entity, $columns[$field] ?? $field, $value);
+                if ($error !== null) {
+                    $this->rejectStorageRow($stats, $type, $external, $error);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private function rejectStorageRow(ApplyStats $stats, string $type, string $externalId, string $reason): void
+    {
+        ++$stats->errors;
+        $this->warning('CoreSync apply: ' . $type . ' ' . $externalId . ' row rejected: ' . $reason);
+    }
 
     private function applyFeaturesFile(string $path, ApplyStats $stats): int
     {
@@ -3767,6 +3978,9 @@ class Applier
         $data = (array) $line['data'];
         $name = (string) ($data['name'] ?? '');
 
+        if (!$this->storageRowsFit($this->featuresEntity, [['name' => $name]], $stats, 'feature', $externalId)) {
+            return;
+        }
         $identity = $this->prepareDictionaryMapForApply(
             Contract::ENTITY_FEATURE,
             $externalId,
@@ -3807,12 +4021,16 @@ class Applier
         }
 
         if ($decision === Contract::MAP_CREATE) {
-            $localId = (int) $this->featuresEntity->add([
+            $fields = [
                 'name'        => $name,
                 'in_filter'   => !empty($data['filterable']) ? 1 : 0,
                 'visible'     => 1,
                 'external_id' => $externalId,
-            ]);
+            ];
+            if (strlen(Translit::translitAlpha($name)) > 255) {
+                $fields['url'] = FeatureValueTranslit::fromValue($name);
+            }
+            $localId = (int) $this->featuresEntity->add($fields);
             $this->map->recordCreate(Contract::ENTITY_FEATURE, $externalId, $localId, $hash);
             $stats->upserted++;
 
@@ -3830,6 +4048,10 @@ class Applier
     private function applyFeatureV5Line(array $line, ApplyStats $stats): void
     {
         $external = (string) $line['external_id'];
+        if (isset($this->v5RejectedFeatures[$external])) {
+            $this->rejectStorageRow($stats, 'feature', $external, $this->v5RejectedFeatures[$external]);
+            return;
+        }
         $hash = $this->v5PolicyHash((string) $line['hash']);
         $parentPolicy = $this->v5AdoptionPlan !== null ? $this->v5AdoptionPlan->parent($external) : null;
         $parentDisplay = $this->v5EffectiveParentDisplay($line, $parentPolicy);
@@ -3851,6 +4073,8 @@ class Applier
             }
             $optionMap = $this->map->find(Contract::ENTITY_FEATURE_VALUE, $key);
             if ($optionMap === null
+                || (isset($this->v5OptionPlan[$key]) && (int)$optionMap->local_id !== $this->v5OptionPlan[$key])
+                || !$this->automaticAliasDisplayCurrent($key,(int)$optionMap->local_id)
                 || (string) $optionMap->applied_hash !== $this->v5PolicyHash(
                     hash('sha256', (string) json_encode($option))
                 ) || ($optionPolicy !== null && !$this->policyTargetDisplayCurrent(
@@ -3879,13 +4103,14 @@ class Applier
                 $canonicalParent = $this->v5ParentCanonical[$external] ?? $external;
                 $fields = [
                     'name'=>$parentPolicy !== null ? $parentPolicy['display']['ru'] : $line['data']['name'],
+                    'url'=>FeatureValueTranslit::fromValue($parentPolicy !== null ? $parentPolicy['display']['ru'] : $line['data']['name']),
                     'in_filter'=>($parentPolicy['filterable_resolution']['target']
                         ?? !empty($line['data']['filterable'])) ? 1 : 0,
                     'visible'=>1,
                     'external_id'=>$canonicalParent,
                 ];
                 if ($canonicalParent !== $external || ($parentPolicy !== null && isset($parentPolicy['create_group']))) {
-                    $fields['url'] = Translit::translitAlpha($parentPolicy['display']['ru']);
+                    $fields['url'] = FeatureValueTranslit::fromValue($parentPolicy['display']['ru']);
                 }
                 $featureId = $this->map->addEntityChecked($this->featuresEntity, $fields, 'feature v5');
                 $this->v5FeaturePlan[$external] = $featureId;
@@ -3909,6 +4134,10 @@ class Applier
             foreach ($line['data']['option_records'] as $option) {
                 $key = $external . ':' . $option['external_id'];
                 if (!isset($this->v5MaterializedOptionKeys[$key])) { continue; }
+                if (isset($this->v5RejectedOptions[$key])) {
+                    $this->rejectStorageRow($stats, 'feature option', $key, $this->v5RejectedOptions[$key]);
+                    continue;
+                }
                 $optionPolicy = $this->v5AdoptionPlan !== null ? $this->v5AdoptionPlan->option($key) : null;
                 if ($optionPolicy !== null && ($optionPolicy['mode'] ?? null) === 'preserve_existing_equivalent_set') {
                     $this->applyPolicySplitDisplay($optionPolicy);
@@ -3920,6 +4149,8 @@ class Applier
                 $optionHash = $this->v5PolicyHash(hash('sha256', (string) json_encode($option)));
                 $optionMap = $this->map->find(Contract::ENTITY_FEATURE_VALUE, $key);
                 if ($optionMap !== null && (string) $optionMap->applied_hash === $optionHash
+                    && (int)$optionMap->local_id === $this->v5OptionPlan[$key]
+                    && $this->automaticAliasDisplayCurrent($key,(int)$optionMap->local_id)
                     && ($optionPolicy === null || $this->policyTargetDisplayCurrent(
                         $this->featuresValuesEntity, (int) $optionMap->local_id, 'value', $optionPolicy['display']
                     ))) { continue; }
@@ -3929,11 +4160,12 @@ class Applier
                 if ($valueId === 0 && $canonicalKey !== $key) {
                     $valueId = $this->v5OptionPlan[$canonicalKey] ?? 0;
                 }
+                $displayOption = $this->v5AliasRecords[$key] ?? $option;
                 if ($valueId === 0) {
                     $valueId = $this->map->addEntityChecked($this->featuresValuesEntity, [
                         'feature_id'=>$featureId,
-                        'value'=>$option['value'],
-                        'translit'=>Translit::translitAlpha($option['value']),
+                        'value'=>$displayOption['value'],
+                        'translit'=>FeatureValueTranslit::fromValue($displayOption['value']),
                     ], 'feature value v5');
                     $this->v5OptionPlan[$key] = $valueId;
                     foreach ($this->v5OptionCanonical as $member => $memberCanonical) {
@@ -3942,7 +4174,7 @@ class Applier
                         }
                     }
                 }
-                foreach ($option['translations'] as $translation) {
+                foreach ($displayOption['translations'] as $translation) {
                     $this->languages->setLangId($this->productContentLanguageIds[$translation['language']]);
                     $language = $translation['language'];
                     $desired = $optionPolicy !== null && isset($optionPolicy['display'][$language])
@@ -3952,6 +4184,14 @@ class Applier
                         $this->map->updateEntityChecked($this->featuresValuesEntity, $valueId, ['value'=>$desired], 'feature value v5 translation');
                     }
                 }
+                if (isset($this->v5OptionAliases[$key]) && $this->v5OptionPlan[$key] !== $valueId) {
+                    foreach ($this->v5OptionAliases as $alias => $canonical) {
+                        if ($canonical === $this->v5OptionAliases[$key]) {
+                            $this->v5OptionPlan[$alias] = $valueId;
+                        }
+                    }
+                }
+                $this->v5OptionPlan[$key] = $valueId;
                 if ($optionMap === null) {
                     $this->map->recordCreateChecked(Contract::ENTITY_FEATURE_VALUE, $key, $valueId, $optionHash);
                 } else {
@@ -4059,6 +4299,17 @@ class Applier
      */
     private function applyProductLine(array $line, ApplyStats $stats): void
     {
+        if ($this->schemaMajor === 5) {
+            foreach ($line['data']['feature_values'] ?? [] as $pair) {
+                $feature = (string) ($pair['feature_external_id'] ?? '');
+                $key = $feature . ':' . (string) ($pair['option_external_id'] ?? '');
+                if (isset($this->v5RejectedFeatures[$feature]) || isset($this->v5RejectedOptions[$key])) {
+                    $this->rejectStorageRow($stats, 'product', (string) $line['external_id'],
+                        'depends on rejected feature option ' . $key);
+                    return;
+                }
+            }
+        }
         if ($this->schemaMajor >= 3) {
             $this->applyProductV3Line($line, $stats);
 
@@ -4128,6 +4379,12 @@ class Applier
             'meta_keywords'    => (string) ($seo['keywords'] ?? ''),
             'meta_description' => (string) ($seo['description'] ?? ''),
         ];
+        if (!$this->storageRowsFit($this->productsEntity, [$fields], $stats, 'product', $externalId)
+            || !$this->storageRowsFit($this->variantsEntity, (array)($data['variants'] ?? []), $stats, 'product variants', $externalId)) { return; }
+        foreach ($data['feature_values'] ?? [] as $pair) {
+            if (isset($pair['value']) && !$this->storageRowsFit($this->featuresValuesEntity,
+                [['value' => $pair['value']]], $stats, 'product feature value', $externalId)) { return; }
+        }
         // Пустой slug ядра = генерация url делегирована приёмнику: НЕ пишем url (иначе на update
         // затрём уже сгенерированный Okay url пустым → фронт-404). Okay сам построит при create /
         // сохранит при update. Стык SAT-RT. Явный непустой slug пишется + сверяется пост-проверкой.
@@ -4139,6 +4396,7 @@ class Applier
         }
 
         if ($decision === Contract::MAP_CREATE) {
+            if ($slug === '' && !$this->generatedUrlFits($fields['name'], $stats, 'product', $externalId)) { return; }
             $localId = (int) $this->productsEntity->add($fields);
             if (!$this->urlMatches($this->productsEntity, $localId, $slug)) {
                 $this->slugMutationError('product', $externalId, $slug, $stats);
@@ -4187,6 +4445,16 @@ class Applier
         $externalId = (string) $line['external_id'];
         $hash = $this->v5PolicyHash((string) $line['hash']);
         $data = (array) $line['data'];
+        if (!$this->storageRowsFit($this->productsEntity, $data['translations'], $stats, 'product', $externalId)
+            || !$this->storageRowsFit($this->variantsEntity, $data['variants'], $stats, 'product variants', $externalId)) {
+            return;
+        }
+        foreach ($data['feature_values'] ?? [] as $pair) {
+            if (isset($pair['value']) && !$this->storageRowsFit($this->featuresValuesEntity,
+                [['value' => $pair['value']]], $stats, 'product feature value', $externalId)) {
+                return;
+            }
+        }
         $documents = $this->schemaMajor >= 4 ? (array) $data['documents'] : [];
         $row = $this->map->find(Contract::ENTITY_PRODUCT, $externalId);
         // A price hold is an instruction for an existing local product/variant only.
@@ -4275,6 +4543,9 @@ class Applier
 
             return;
         }
+
+        if ($slug === '' && ($row === null || (int)($row->local_id ?? 0) < 1)
+            && !$this->generatedUrlFits((string)$createName, $stats, 'product', $externalId)) { return; }
 
         $checkpoint = $row;
         $localId = $row === null || ($row->local_id ?? null) === null ? 0 : (int) $row->local_id;
@@ -4686,7 +4957,7 @@ class Applier
      */
     private function resolveFeatureValueId(int $featureId, string $value, ApplyStats $stats): int
     {
-        $translit = Translit::translitAlpha($value);
+        $translit = FeatureValueTranslit::fromValue($value);
         $valueId = $this->findFeatureValueId($featureId, $value, $translit);
         if ($valueId > 0) {
             return $valueId;
@@ -6094,6 +6365,9 @@ class Applier
 
             return;
         }
+
+        if (!$this->storageRowsFit($this->redirectsEntity, [['request_url' => $requestUrl, 'result_url' => $resultUrl]],
+            $stats, 'redirect', $externalId)) { return; }
 
         $existing = $this->redirectsEntity->findOne(['request_url' => $requestUrl]);
         $fields = [
