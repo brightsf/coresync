@@ -26,10 +26,11 @@ case "${1:-filter-seo}" in
   category-feature-values) test_name=CategoryFeatureValuesIntegration ;;
   feature-value-translit) test_name=FeatureValueTranslitIntegration ;;
   feature-option-aliases) test_name=FeatureOptionAliasesIntegration ;;
+  lookup-indexes) test_name=LookupIndexesIntegration ;;
   category-feature-meta-sitemap) test_name=CategoryFeatureMetaSitemapIntegration ;;
   main-image-repair) test_name=MainImageRepairIntegration ;;
   landing-guard) test_name=FilterSeoLandingGuardIntegration ;;
-  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|category-feature-values|category-feature-meta-sitemap|feature-value-translit|feature-option-aliases|main-image-repair|landing-guard]' >&2; exit 2 ;;
+  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|category-feature-values|category-feature-meta-sitemap|feature-value-translit|feature-option-aliases|lookup-indexes|main-image-repair|landing-guard]' >&2; exit 2 ;;
 esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

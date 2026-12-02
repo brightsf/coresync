@@ -102,6 +102,7 @@ class Init extends AbstractInit
         $this->installDictionaryIdentityFields();
 
         $this->installTables($this->installSchemaMigration());
+        $this->update_1_10_8();
         $this->update_1_8_3();
         $this->update_1_9_3();
         $this->installCategoryFeatureSettings();
@@ -558,6 +559,13 @@ class Init extends AbstractInit
                                WHERE current_image.id = p.main_image_id AND current_image.product_id = p.id)
                AND EXISTS (SELECT 1 FROM __format__coresync_map AS m WHERE m.entity_type = 'product' AND m.local_id = p.id)"
         );
+    }
+
+    public function update_1_10_8(): void
+    {
+        $migration = $this->installSchemaMigration();
+        $migration->addIndexIfMissing(self::MAP_TABLE, 'entity_type_local_id', ['entity_type', 'local_id']);
+        $migration->addIndexIfMissing(self::IMAGES_TABLE, 'image_id_lookup', ['image_id']);
     }
 
     public function installCategoryFeatureSettings(): void

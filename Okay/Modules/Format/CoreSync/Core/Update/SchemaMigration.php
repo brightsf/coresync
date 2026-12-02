@@ -135,4 +135,52 @@ class SchemaMigration
         }
         $this->execute('ALTER TABLE `' . $table . '` ADD COLUMN `' . $column . '` ' . $columnDdl);
     }
+    /** Recognize a full, visible covering prefix even under another index name. */
+    public function indexCovers(string $table, array $columns): bool
+    {
+        $sql = $this->queryFactory->newSqlQuery();
+        $sql->setStatement('SHOW INDEX FROM `' . $table . '`');
+        if ($this->db->query($sql) === false) {
+            throw new UpdateException('CoreSync schema: cannot read indexes of ' . $table);
+        }
+        $indexes = [];
+        foreach ((array) $this->db->results() as $row) {
+            if (!is_object($row) || !isset($row->Key_name, $row->Seq_in_index)) { continue; }
+            $indexes[(string) $row->Key_name][(int) $row->Seq_in_index] = $row;
+        }
+        foreach ($indexes as $parts) {
+            $covered = true;
+            foreach (array_values($columns) as $position => $column) {
+                $part = $parts[$position + 1] ?? null;
+                if ($part === null || strcasecmp((string) ($part->Column_name ?? ''), $column) !== 0
+                    || ($part->Sub_part ?? null) !== null
+                    || strtoupper((string) ($part->Index_type ?? '')) !== 'BTREE'
+                    || strtoupper((string) ($part->Visible ?? 'YES')) !== 'YES'
+                    || strtoupper((string) ($part->Ignored ?? 'NO')) === 'YES') {
+                    $covered = false;
+                    break;
+                }
+            }
+            if ($covered && $columns !== []) { return true; }
+        }
+        return false;
+    }
+
+    /** Fail closed on metadata, DDL and readback failure; never drop a site's own index. */
+    public function addIndexIfMissing(string $table, string $name, array $columns): void
+    {
+        foreach (array_merge([$table, $name], $columns) as $identifier) {
+            if (!is_string($identifier) || preg_match('/\A[a-zA-Z0-9_]+\z/D', $identifier) !== 1) {
+                throw new UpdateException('CoreSync schema: invalid index identifier');
+            }
+        }
+        if ($columns === []) { throw new UpdateException('CoreSync schema: empty index columns'); }
+        if ($this->indexCovers($table, $columns)) { return; }
+        $quoted = array_map(static function (string $column): string { return '`' . $column . '`'; }, $columns);
+        $this->execute('ALTER TABLE `' . $table . '` ADD INDEX `' . $name . '` (' . implode(', ', $quoted) . ')');
+        if (!$this->indexCovers($table, $columns)) {
+            throw new UpdateException('CoreSync schema: index readback mismatch for ' . $table);
+        }
+    }
+
 }
