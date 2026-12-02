@@ -54,6 +54,9 @@ class ApplyStats
     /** @var int записи карты, отсутствующие в снапшоте (для held-отчёта) */
     public $absentCount = 0;
 
+    public $textFieldsOmittedCount = 0;
+    public $textFieldsOmittedSamples = [];
+
     public $featureLinksAdded = 0;
     public $featureLinksRemoved = 0;
     public $featureLinksProtected = 0;
@@ -147,7 +150,9 @@ class ApplyStats
             'document_files_deferred'   => $this->documentFilesDeferred,
             'document_files_removed'    => $this->documentFilesRemoved,
             'documents_pending'         => $this->documentsPending,
-        ] + ($this->variantOldPrice ? [
+        ] + ($this->textFieldsOmittedCount > 0 ? ['text_fields_omitted' => [
+            'count' => $this->textFieldsOmittedCount, 'samples' => $this->textFieldsOmittedSamples,
+        ]] : []) + ($this->variantOldPrice ? [
             'old_price_written' => $this->oldPriceWritten,
             'old_price_cleared' => $this->oldPriceCleared,
         ] : []) + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : [])

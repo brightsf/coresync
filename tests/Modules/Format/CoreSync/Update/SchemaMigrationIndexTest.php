@@ -9,6 +9,8 @@ use Okay\Modules\Format\CoreSync\Core\Update\UpdateException;
 use Okay\Modules\Format\CoreSync\Init\Init;
 use PHPUnit\Framework\TestCase;
 
+require_once dirname(__DIR__,5).'/Okay/Core/config/constants.php';
+
 final class SchemaMigrationIndexTest extends TestCase
 {
     private function index(string $name, array $columns, array $extra=[]): array

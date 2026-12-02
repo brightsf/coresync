@@ -504,6 +504,37 @@ class ProductV3ApplyTest extends TestCase
         $gateway->findEntityRows(new \stdClass(), ['external_id' => '42']);
     }
 
+    public function testOversizedOptionalMetaKeepsProductAndAppliesOtherFields(): void
+    {
+        $fixture = $this->sharedFixture();
+        $current = 777;
+        $env = $this->buildEnv(['UAH' => 7], $this->languages($fixture, $current));
+        $this->putProductRows([$fixture['product_row']]);
+        self::assertSame(Contract::STATUS_APPLIED, $this->runApply($env, $this->v3Manifest($fixture))[0]);
+        $before = $env->prod->languageRows[1];
+        $row = $fixture['product_row'];
+        $row['data']['translations'][0]['seo_title'] = str_repeat('a', 300);
+        $row['data']['translations'][0]['name'] = 'Changed name';
+        $row['data']['variants'][0]['price']['amount'] = '999.00';
+        $row['hash'] = 'changed-meta';
+        $gateway = $this->getMockBuilder(MapGateway::class)->setConstructorArgs([$env->map])
+            ->onlyMethods(['stringLengthError'])->getMock();
+        $gateway->method('stringLengthError')->willReturnCallback(static function ($entity, $field, $value) {
+            return $field === 'meta_title' && mb_strlen($value) > 255 ? 'meta_title exceeds 255' : null;
+        });
+        $property = new \ReflectionProperty($env->applier, 'map');
+        $property->setAccessible(true); $property->setValue($env->applier, $gateway);
+        $method = new \ReflectionMethod($env->applier, 'applyProductV3Line'); $method->setAccessible(true);
+        $stats = new \Okay\Modules\Format\CoreSync\Core\Apply\ApplyStats();
+        $method->invoke($env->applier, $row, $stats);
+        self::assertSame(0, $stats->errors);
+        self::assertSame('Changed name', $env->prod->languageRows[1][91]['name']);
+        self::assertEquals(999, $env->var->rows[1]['price']);
+        self::assertSame($before[91]['meta_title'], $env->prod->languageRows[1][91]['meta_title']);
+        self::assertSame(1, $stats->toArray()['text_fields_omitted']['count']);
+        self::assertSame('seo_title', $stats->toArray()['text_fields_omitted']['samples'][0]['field']);
+    }
+
     /** @param array<string, mixed> $fixture */
     private function languages(array $fixture, int &$currentLanguageId): Languages
     {

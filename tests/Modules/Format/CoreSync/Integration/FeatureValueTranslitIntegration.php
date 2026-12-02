@@ -24,6 +24,25 @@ require_once '/cs/tests/Modules/Format/CoreSync/Support/ApplierStubs.php';
 
 final class FeatureValueTranslitIntegration extends TestCase
 {
+    public function testOptionalMetaIsOmittedAgainstActual255CharacterColumns(): void
+    {
+        OkayDatabase::reset();
+        $pdo=OkayDatabase::pdo();
+        $pdo->exec('CREATE TABLE ok_products (id int PRIMARY KEY,meta_title varchar(255))');
+        $pdo->exec('CREATE TABLE ok_lang_products (product_id int,lang_id int,meta_title varchar(255))');
+        $applier=(new ReflectionClass(Applier::class))->newInstanceWithoutConstructor();
+        $products=OkayDatabase::service(EntityFactory::class)->get(\Okay\Entities\ProductsEntity::class);
+        foreach(['map'=>new MapGateway(new MapEntityStub()),'productsEntity'=>$products] as $key=>$value) {
+            $property=new ReflectionProperty(Applier::class,$key);$property->setAccessible(true);$property->setValue($applier,$value);
+        }
+        $method=new ReflectionMethod(Applier::class,'omitOversizedProductTexts');$method->setAccessible(true);$stats=new ApplyStats();
+        $fields=$method->invoke($applier,['seo_title'=>str_repeat('Щ',300),'name'=>'Keep product'],$stats,'56367','uk');
+        self::assertSame(['name'=>'Keep product'],$fields);
+        self::assertSame(0,$stats->errors);
+        self::assertSame(1,$stats->toArray()['text_fields_omitted']['count']);
+        self::assertSame('meta_title length 300 exceeds target column limit 255',$stats->toArray()['text_fields_omitted']['samples'][0]['reason']);
+    }
+
     public function testNativeV5ValueWriteReadbackAndReplayOn255ByteColumns(): void
     {
         OkayDatabase::reset();

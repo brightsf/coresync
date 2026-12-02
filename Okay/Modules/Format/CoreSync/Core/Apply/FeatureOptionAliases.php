@@ -14,7 +14,7 @@ final class FeatureOptionAliases
         $groups = [];
         foreach ($options as $option) {
             if (in_array($option['external_id'], $excludedIds, true)) { continue; }
-            $groups[FeatureValueTranslit::fromValue($option['value'])][] = $option;
+            $groups[FeatureValueIdentity::normalize($option['value'])][] = $option;
         }
         $canonical = [];
         foreach ($groups as $group) {
@@ -25,4 +25,29 @@ final class FeatureOptionAliases
         }
         return $canonical;
     }
+    /** Source order, never input order, decides the native-token winner. */
+    public static function tokens(array $options, array $excludedIds = []): array
+    {
+        usort($options, static function(array $a,array $b):int {
+            return strlen($a['external_id']) <=> strlen($b['external_id']) ?: strcmp($a['external_id'],$b['external_id']);
+        });
+        $identities=[];$occupied=[];$tokens=[];
+        foreach($options as $option) {
+            if(in_array($option['external_id'],$excludedIds,true)) { continue; }
+            $identity=FeatureValueIdentity::normalize($option['value']);
+            if(!isset($identities[$identity])) {
+                $token=FeatureValueTranslit::fromValue($option['value']);
+                if(isset($occupied[$token]) && $occupied[$token]!==$identity) {
+                    $token=FeatureValueIdentity::collisionToken($option['value'],$token);
+                }
+                if (isset($occupied[$token]) && $occupied[$token] !== $identity) {
+                    throw new \Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException('feature option normalized hash collision');
+                }
+                $identities[$identity]=$token;$occupied[$token]=$identity;
+            }
+            $tokens[$option['external_id']]=$identities[$identity];
+        }
+        return $tokens;
+    }
+
 }

@@ -22,6 +22,7 @@ use Tests\Modules\Format\SeoFilter\Support\OkayDatabase;
 
 require_once '/cs/tests/Modules/Format/CoreSync/Support/ApplierStubs.php';
 require_once '/cs/tests/Modules/Format/CoreSync/Support/FakeFilterSeoSiteReader.php';
+require_once '/cs/tests/Modules/Format/CoreSync/Support/BuildsNativeFullHarness.php';
 
 /**
  * FilterSeoApplier против настоящего ExchangeApi канонического Format/SeoFilter на MySQL (golden
@@ -32,6 +33,7 @@ require_once '/cs/tests/Modules/Format/CoreSync/Support/FakeFilterSeoSiteReader.
  */
 class FilterSeoExchangeApiIntegration extends DbTestCase
 {
+    use \Tests\Modules\Format\CoreSync\Support\BuildsNativeFullHarness;
     private const FIXTURES = '/cs/tests/Modules/Format/CoreSync/fixtures/golden-filter-seo/';
 
     /** @var string */
@@ -329,6 +331,69 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         }
         self::assertFalse($called);
         self::assertSame($candidate, $resolver->active());
+    }
+
+    public function testFirstFullDefersAndPublishesLandingThroughNativeApi(): void
+    {
+        $pdo = $this->pdo();
+        $pdo->exec('CREATE TABLE ok_format__coresync_category_feature_settings (scope_key varchar(64) PRIMARY KEY,snapshot_version bigint,projection longtext) ENGINE=InnoDB');
+        $pdo->exec('CREATE TABLE ok_format__coresync_map (id int AUTO_INCREMENT PRIMARY KEY,entity_type varchar(64),external_id varchar(64),local_id int,applied_hash varchar(64),image_state varchar(255),UNIQUE KEY identity (entity_type,external_id)) ENGINE=InnoDB');
+        $columns = $pdo->query('SHOW COLUMNS FROM ok_features')->fetchAll(\PDO::FETCH_COLUMN);
+        foreach (array_diff(FeaturesEntity::getFields(), $columns) as $column) {
+            $pdo->exec("ALTER TABLE ok_features ADD `$column` varchar(512) NOT NULL DEFAULT ''");
+        }
+        $pdo->exec("UPDATE ok_features SET external_id='101',visible=1,in_filter=0 WHERE id=7");
+        $pdo->exec('CREATE TABLE ok_lang_features (feature_id int,lang_id int,name varchar(255),description text)');
+        $pdo->exec("INSERT INTO ok_lang_features VALUES (7,1,'Material',''),(7,2,'Material','')");
+        $pdo->exec('CREATE TABLE ok_products_features_values (product_id int,value_id int)');
+        $pdo->exec('CREATE TABLE ok_categories_features (category_id int,feature_id int)');
+        $pdo->exec('ALTER TABLE ok_features_values ADD to_index tinyint DEFAULT 1, ADD external_id varchar(64)');
+        $pdo->exec('CREATE TABLE ok_lang_features_values (feature_value_id int,lang_id int,value varchar(255),translit varchar(255),position int DEFAULT 0,PRIMARY KEY(feature_value_id,lang_id))');
+        $env = $this->nativeFullEnv();
+        $map = new MapGateway(OkayDatabase::service(EntityFactory::class)->get(\Okay\Modules\Format\CoreSync\Entities\CoreSyncMapEntity::class));
+        $map->recordCreate(Contract::ENTITY_FEATURE,'101',7,'old');
+        $map->recordCreate(Contract::ENTITY_FEATURE_VALUE,'101:9011',42,'old');
+        $map->recordCreate(Contract::ENTITY_CATEGORY,'12',4,'old');
+        $env->cat->rows[4]=['id'=>4,'external_id'=>'12','name'=>'Category','url'=>'category-12'];
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->willReturnCallback(static function($key) {
+            if ($key===Contract::SETTINGS_KEY) { return ['currency_map'=>['UAH'=>7],'lang_id'=>1,'source_instance'=>'i18n-fixture','channel_code'=>'test']; }
+            return in_array($key,[CategoryFeatureSettingsResolver::ENABLED,CategoryFeatureSettingsResolver::READY],true)?'1':null;
+        });
+        $store = new CategoryFeatureSettingsStore(OkayDatabase::service(\Okay\Core\Database::class),OkayDatabase::service(\Okay\Core\QueryFactory::class),OkayDatabase::service(\Aura\Sql\ExtendedPdo::class),OkayDatabase::service(\Okay\Core\Config::class));
+        $resolver = new CategoryFeatureSettingsResolver($settings,$store);
+        $site = new FilterSeoSiteReader(OkayDatabase::service(EntityFactory::class),new ProductContentLanguageCatalog(OkayDatabase::service(Languages::class)),$resolver);
+        foreach (['settings'=>$settings,'categoryFeatureSettings'=>$resolver,'categoryFeatureSite'=>$site,'filterSeoApplier'=>$this->applier($site)] as $key=>$value) {
+            $property=new \ReflectionProperty($env->applier,$key);$property->setAccessible(true);$property->setValue($env->applier,$value);
+        }
+        $feature=['external_id'=>'101','data'=>['name'=>'Material','type'=>'list','unit'=>null,'filterable'=>false,'options'=>['Steel'],
+            'translations'=>[['language'=>'ru','name'=>'Material'],['language'=>'uk','name'=>'Material']],
+            'option_records'=>[['external_id'=>'9011','value'=>'Steel','translations'=>[['language'=>'ru','value'=>'Steel'],['language'=>'uk','value'=>'Steel']]]]]];
+        $category=['external_id'=>'12','data'=>['parent_external_id'=>null,'position'=>0,'is_active'=>true,'image'=>null,
+            'source_identity'=>['namespace'=>'okaysat','instance'=>'i18n-fixture','entity'=>'category','id'=>'12'],
+            'translations'=>[['language'=>'ru','name'=>'Category','slug'=>'category-12'],['language'=>'uk','name'=>'Category','slug'=>'category-12']]]];
+        $map->recordUpdateChecked($map->find(Contract::ENTITY_CATEGORY,'12'),4,FilterSeoRowValidator::canonicalHash($category['data']));
+        $package=$this->nativeFull([$feature],[],[$category]);
+        $package[0]['filter_seo']=['version'=>'1.0.0'];$package[0]['category_feature_settings']=['version'=>'1.0.0'];
+        $landing=json_decode(explode("\n",gzdecode(file_get_contents(self::FIXTURES.'full/filter-landings.ndjson.gz')))[0],true);
+        $landing['data']['category_external_id']='12';$landing['data']['brand_external_id']=null;$landing['data']['slug']='native-first-full';$landing['data']['redirect_from']=[];
+        $landing['data']['conditions']=[['feature_external_id'=>'101','value_external_ids'=>['9011']]];
+        $rules=['external_id'=>'12','data'=>['features'=>[['feature_external_id'=>'101','position'=>0,'show_in_filter'=>true,'show_in_preview'=>false]]]];
+        foreach (['category-feature-settings'=>[$rules],'filter-landings'=>[$landing],'filter-meta'=>[]] as $name=>$rows) {
+            $lines=[];foreach($rows as $row){$row['hash']=FilterSeoRowValidator::canonicalHash($row['data']);$lines[]=json_encode($row,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);}
+            $bytes=gzencode(implode("\n",$lines).($lines?"\n":''));$name.='.ndjson.gz';file_put_contents($package[1].'/'.$name,$bytes);
+            $package[0]['files'][]=['name'=>$name,'bytes'=>strlen($bytes),'sha256'=>hash('sha256',$bytes),'rows'=>count($rows)];
+        }
+        try {
+            self::assertSame([], $resolver->active());
+            [$status,$stats]=$this->runNativeFull($env->applier,$package);
+            self::assertSame(Contract::STATUS_APPLIED,$status);
+            self::assertSame(1,$stats->filterSeo['landings']['created'],json_encode($stats->toArray(),JSON_UNESCAPED_UNICODE));
+            self::assertSame(0,$stats->filterSeo['landings']['skipped']);
+            self::assertNotNull($this->api()->findLandingByUrl('native-first-full'));
+            self::assertSame(0,(int)$pdo->query('SELECT in_filter FROM ok_features WHERE id=7')->fetchColumn());
+            self::assertSame(0,(int)$pdo->query('SELECT COUNT(*) FROM ok_categories_features')->fetchColumn());
+        } finally { $this->removeNativePackage($package); }
     }
 
     private function seedManualLanding(array $overrides = []): int

@@ -19,9 +19,11 @@ use Tests\Modules\Format\CoreSync\Support\MapEntityStub;
 use Tests\Modules\Format\SeoFilter\Support\OkayDatabase;
 
 require_once '/cs/tests/Modules/Format/CoreSync/Support/ApplierStubs.php';
+require_once '/cs/tests/Modules/Format/CoreSync/Support/BuildsNativeFullHarness.php';
 
 final class FeatureOptionAliasesIntegration extends TestCase
 {
+    use \Tests\Modules\Format\CoreSync\Support\BuildsNativeFullHarness;
     /** @dataProvider orders */
     public function testAliasesShareOnePhysicalValueAndCanonicalLabels(array $ids): void
     {
@@ -296,6 +298,92 @@ final class FeatureOptionAliasesIntegration extends TestCase
         $after = $this->repairTables();
         self::assertSame(0, $merger->merge($groups, $map));
         self::assertSame($after, $this->repairTables());
+    }
+
+
+    public function testFreeValuesWithOneTranslitKeepTheirOwnText(): void
+    {
+        [$applier] = $this->environment();
+        $method=new ReflectionMethod(Applier::class,'resolveFeatureValueId');$method->setAccessible(true);
+        $first=$method->invoke($applier,7,'PRB-1',new ApplyStats());
+        $second=$method->invoke($applier,7,'PRBM1',new ApplyStats());
+        self::assertNotSame($first,$second);
+        self::assertSame($first,$method->invoke($applier,7,' prb-1 ',new ApplyStats()));
+        self::assertSame($second,$method->invoke($applier,7,'PRBM1',new ApplyStats()));
+        $rows=OkayDatabase::pdo()->query('SELECT id,value,translit FROM ok_features_values WHERE id IN ('.(int)$first.','.(int)$second.') ORDER BY id')->fetchAll(\PDO::FETCH_ASSOC);
+        self::assertSame(['PRB-1','PRBM1'],array_column($rows,'value'));
+        self::assertSame(['prbm1','prbm1h'.substr(hash('sha256','prbm1'),0,32)],array_column($rows,'translit'));
+    }
+
+
+    private function distinctCollisionLine(): array
+    {
+        $line=$this->line(['10','2']);
+        foreach($line['data']['option_records']as&$o){$o['value']=$o['external_id']==='2'?'PRB-1':'PRBM1';foreach($o['translations']as&$t)$t['value']=$o['value'];unset($t);}unset($o);
+        return $line;
+    }
+
+    public function testDistinctOptionsReceiveDistinctTokensInReverseInputOrder(): void
+    {
+        [$applier,$map]=$this->environment();$line=$this->distinctCollisionLine();
+        $this->apply($applier,$line);
+        $a=$map->localId(Contract::ENTITY_FEATURE_VALUE,'58:2');$b=$map->localId(Contract::ENTITY_FEATURE_VALUE,'58:10');
+        self::assertNotSame($a,$b);
+        $pdo=OkayDatabase::pdo();
+        self::assertSame('prbm1',$pdo->query('SELECT translit FROM ok_features_values WHERE id='.(int)$a)->fetchColumn());
+        self::assertSame('prbm1h'.substr(hash('sha256','prbm1'),0,32),$pdo->query('SELECT translit FROM ok_features_values WHERE id='.(int)$b)->fetchColumn());
+        self::assertSame(1,$this->apply($applier,$line)->skipped);
+    }
+
+    public function testFormerlySharedOptionMapIsSplitWithoutRenamingOldValue(): void
+    {
+        [$applier,$map]=$this->environment();$line=$this->distinctCollisionLine();
+        $pdo=OkayDatabase::pdo();$pdo->exec("INSERT INTO ok_features_values(feature_id,value,translit) VALUES(7,'PRB-1','prbm1')");$id=(int)$pdo->lastInsertId();
+        foreach([1,2]as$lid)$pdo->exec("INSERT INTO ok_lang_features_values(feature_value_id,lang_id,value,translit,position) VALUES($id,$lid,'PRB-1','prbm1',0)");
+        foreach($line['data']['option_records']as$o)$map->recordCreate(Contract::ENTITY_FEATURE_VALUE,'58:'.$o['external_id'],$id,hash('sha256',json_encode($o)));
+        $this->apply($applier,$line);
+        self::assertSame($id,$map->localId(Contract::ENTITY_FEATURE_VALUE,'58:2'));
+        self::assertNotSame($id,$map->localId(Contract::ENTITY_FEATURE_VALUE,'58:10'));
+        self::assertSame('PRB-1',$pdo->query('SELECT value FROM ok_features_values WHERE id='.$id)->fetchColumn());
+        self::assertSame(1,$this->apply($applier,$line)->skipped);
+    }
+
+
+    /** @dataProvider repairLabels */
+    public function testFullActuallyInvokesNativeDuplicateRepair(string $first, string $second, string $token): void
+    {
+        [$unused,$map]=$this->environment(true);$factory=OkayDatabase::service(EntityFactory::class);$values=$factory->get(FeaturesValuesEntity::class);$languages=OkayDatabase::service(Languages::class);$ids=[];
+        $line=$this->line(['2','10']);
+        foreach($line['data']['option_records'] as $i=>&$option) { $option['value']=$i===0?$first:$second; $option['translations'][0]['value']=$option['value']; } unset($option);
+        foreach($line['data']['option_records']as$o){
+            $languages->setLangId(1);$id=(int)$values->add(['feature_id'=>7,'value'=>$o['value'],'translit'=>$o['external_id']==='2'?'da':$token]);
+            $languages->setLangId(2);$values->update($id,['value'=>$o['translations'][1]['value'],'translit'=>'da']);$ids[]=$id;
+            $map->recordCreate(Contract::ENTITY_FEATURE_VALUE,'58:'.$o['external_id'],$id,'old');
+        }
+        $languages->setLangId(1);$pdo=OkayDatabase::pdo();foreach([101,102]as$i=>$pid){$pdo->exec('INSERT INTO ok_products_features_values VALUES('.$pid.','.$ids[$i].')');$map->recordCreate(Contract::ENTITY_FEATURE_LINK,'p'.$pid.':v'.$ids[$i],$ids[$i],'owned');}
+        $env=$this->nativeFullEnv();
+        $merger=new \Okay\Modules\Format\CoreSync\Core\Apply\FeatureValueAliasMerger(OkayDatabase::service(\Okay\Core\Database::class),OkayDatabase::service(\Okay\Core\QueryFactory::class),OkayDatabase::service(\Aura\Sql\ExtendedPdo::class),OkayDatabase::service(\Okay\Core\Config::class),$this->createMock(\Okay\Modules\Format\CoreSync\Core\FilterSeoCapability::class));
+        $this->set($env->applier,'featureValueAliasMerger',$merger);$package=$this->nativeFull([$line]);
+        try{[$status,$stats]=$this->runNativeFull($env->applier,$package);self::assertSame('applied',$status);self::assertSame(0,$stats->errors);self::assertSame(1,(int)$pdo->query('SELECT COUNT(*) FROM ok_features_values')->fetchColumn());self::assertSame([$ids[0],$ids[0]],array_map('intval',$pdo->query('SELECT value_id FROM ok_products_features_values ORDER BY product_id')->fetchAll(\PDO::FETCH_COLUMN)));}finally{$this->removeNativePackage($package);}
+    }
+
+    public function repairLabels(): array { return [['Да','да','da'],[' A  B ','a b','ab-legacy']]; }
+
+    public function testFullRepairsFreeValuesEvenWhenProductHashesMatch(): void
+    {
+        [$unused,$map]=$this->environment(true);$pdo=OkayDatabase::pdo();$old=$map->find(Contract::ENTITY_FEATURE,'58');$map->removeChecked($old);$pdo->exec("UPDATE ok_features SET external_id='attr-manufacturer-article' WHERE id=7");
+        $feature=['external_id'=>'attr-manufacturer-article','data'=>['name'=>'Серия','type'=>'text','unit'=>null,'filterable'=>false,'options'=>[],'translations'=>[],'option_records'=>[]]];
+        $feature['hash']=\Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator::canonicalHash($feature['data']);$map->recordCreate(Contract::ENTITY_FEATURE,$feature['external_id'],7,$feature['hash']);
+        $values=OkayDatabase::service(EntityFactory::class)->get(FeaturesValuesEntity::class);$languages=OkayDatabase::service(Languages::class);$languages->setLangId(1);$oldId=(int)$values->add(['feature_id'=>7,'value'=>'PRB-1','translit'=>'prbm1']);
+        $env=$this->nativeFullEnv();$rows=[];$sample=json_decode(explode("\n",gzdecode(file_get_contents('/cs/tests/Modules/Format/CoreSync/fixtures/golden-variant-old-price/full/products-0001.ndjson.gz')))[0],true);
+        foreach(['1'=>'PRB-1','2'=>'PRBM1']as$external=>$text){$external=(string)$external;
+            $d=$sample['data'];$d['variants']=[$d['variants'][0]];$d['source_identity']['instance']='i18n-fixture';$d['source_identity']['id']=(string)(500+(int)$external);$d['brand_external_id']=null;$d['categories']=['primary'=>null,'additional'=>[]];$d['slug']='p4-product-'.$external;$d['images']=[];$d['documents']=[];$d['feature_values']=[['feature_external_id'=>$feature['external_id'],'value'=>$text]];
+            $d['translations'][]=array_replace($d['translations'][0],['language'=>'uk']);$d['variants'][0]['external_id']=$external;$d['variants'][0]['source_identity']['instance']='i18n-fixture';$d['variants'][0]['source_identity']['id']=(string)(600+(int)$external);unset($d['variants'][0]['old_price']);$d['variants'][0]['sku']='P4-'.$external;
+            $hash=\Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator::canonicalHash($d);$pid=100+(int)$external;$map->recordCreate(Contract::ENTITY_PRODUCT,$external,$pid,$hash);$env->prod->rows[$pid]=['id'=>$pid,'url'=>$d['slug'],'external_id'=>$external];
+            $pdo->exec('INSERT INTO ok_products_features_values VALUES('.$pid.','.$oldId.')');$map->recordCreate(Contract::ENTITY_FEATURE_LINK,'p'.$pid.':v'.$oldId,$oldId,'owned');$rows[]=['external_id'=>$external,'data'=>$d];
+        }
+        $package=$this->nativeFull([$feature],$rows);
+        try{[$status,$stats]=$this->runNativeFull($env->applier,$package);self::assertSame('applied',$status);self::assertSame(0,$stats->errors);$texts=$pdo->query('SELECT fv.value FROM ok_products_features_values pf JOIN ok_features_values fv ON fv.id=pf.value_id ORDER BY pf.product_id')->fetchAll(\PDO::FETCH_COLUMN);self::assertSame(['PRB-1','PRBM1'],$texts);[$status,$repeat]=$this->runNativeFull($env->applier,$package);self::assertSame('applied',$status);self::assertSame(0,$repeat->featureLinksAdded);self::assertSame(0,$repeat->featureLinksRemoved);}finally{$this->removeNativePackage($package);}
     }
 
     private function repairTables(): array

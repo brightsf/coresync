@@ -46,21 +46,22 @@ final class FeatureValueAliasMerger
             if ($this->pdo->inTransaction() || !$this->pdo->beginTransaction()) { $this->fail('exclusive transaction unavailable'); }
             try {
                 $ids=array_merge([$keep],$drops);
-                $physical=$this->rows('SELECT id,feature_id,translit FROM __features_values WHERE id IN (:ids) ORDER BY id FOR UPDATE',['ids'=>$ids]);
+                $physical=$this->rows('SELECT id,feature_id,value,translit FROM __features_values WHERE id IN (:ids) ORDER BY id FOR UPDATE',['ids'=>$ids]);
                 if (count($physical)!==count($ids)) { $this->fail('physical target missing'); }
                 $token=null;
                 foreach ($physical as $row) {
                     if ((int)$row->feature_id!==$feature || (string)$row->translit==='') { $this->fail('physical feature/token drift'); }
-                    if ($token!==null && $token!==(string)$row->translit) { $this->fail('physical tokens differ'); }
+                    if (!isset($group['allowed_normalized_values']) && $token!==null && $token!==(string)$row->translit) { $this->fail('physical tokens differ'); }
                     $token=(string)$row->translit;
                 }
+                $this->assertMeanings($physical, $group['allowed_normalized_values'] ?? null);
                 $this->rows('SELECT id FROM __format__coresync_map WHERE entity_type IN (:types) AND local_id IN (:ids) FOR UPDATE',
                     ['types'=>[Contract::ENTITY_FEATURE_VALUE,Contract::ENTITY_FEATURE_LINK,Contract::ENTITY_FEATURE_LINK_ADOPTION],'ids'=>$ids]);
                 $ageOrder=$this->owners($group,$map,$ids);
                 foreach ($drops as $drop) {
                     if ($map->findByLocalId(Contract::ENTITY_FEATURE_LINK_ADOPTION,$drop)!==[]) { $this->fail('reviewed link-adoption target is pinned'); }
                 }
-                $this->languages($ids,$keep,$ageOrder,$token);
+                $this->languages($ids,$keep,$ageOrder,$token,$group['allowed_normalized_values'] ?? null);
                 $links=$this->rows('SELECT product_id,value_id FROM __products_features_values WHERE value_id IN (:ids) ORDER BY product_id,value_id FOR UPDATE',['ids'=>$ids]);
                 $products=[];
                 foreach ($links as $link) { $products[(int)$link->product_id][(int)$link->value_id]=true; }
@@ -132,16 +133,30 @@ final class FeatureValueAliasMerger
         return array_values($order);
     }
 
-    private function languages(array $ids,int $keep,array $ageOrder,string $fallback): void
+    /** Source-normalized alias proof never permits unrelated stored meanings. */
+    private function assertMeanings(array $rows, ?array $allowed): void
+    {
+        if ($allowed === null) { return; }
+        $meanings = [];
+        foreach ($rows as $row) { $meanings[FeatureValueIdentity::normalize((string)$row->value)] = true; }
+        if (count($meanings) < 2) { return; }
+        foreach (array_keys($meanings) as $meaning) {
+            if (!in_array($meaning, $allowed, true)) { $this->fail('stored meanings are not source aliases'); }
+        }
+    }
+
+    private function languages(array $ids,int $keep,array $ageOrder,string $fallback,?array $allowed): void
     {
         $rows=$this->rows('SELECT * FROM __lang_features_values WHERE feature_value_id IN (:ids) ORDER BY lang_id,feature_value_id FOR UPDATE',['ids'=>$ids]);
-        $tokens=[]; $byId=[]; $present=[];
+        $tokens=[]; $byId=[]; $present=[]; $byLanguage=[];
         foreach ($rows as $row) {
             $lang=(int)$row->lang_id; $token=$row->translit===null?$fallback:(string)$row->translit;
-            if (isset($tokens[$lang]) && $tokens[$lang]!==$token) { $this->fail('localized token drift'); }
+            if ($allowed === null && isset($tokens[$lang]) && $tokens[$lang]!==$token) { $this->fail('localized token drift'); }
+            $byLanguage[$lang][]=$row;
             $tokens[$lang]=$token; $byId[(int)$row->feature_value_id][]=$row;
             if ((int)$row->feature_value_id===$keep) { $present[$lang]=true; }
         }
+        foreach ($byLanguage as $localized) { $this->assertMeanings($localized,$allowed); }
         foreach ($ageOrder as $id) {
             foreach ($byId[$id]??[] as $row) {
                 $lang=(int)$row->lang_id;
