@@ -23,9 +23,10 @@ set -euo pipefail
 case "${1:-filter-seo}" in
   filter-seo) test_name=FilterSeoExchangeApiIntegration ;;
   category-feature-settings-store) test_name=CategoryFeatureSettingsStoreIntegration ;;
+  category-feature-values) test_name=CategoryFeatureValuesIntegration ;;
   main-image-repair) test_name=MainImageRepairIntegration ;;
   landing-guard) test_name=FilterSeoLandingGuardIntegration ;;
-  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|main-image-repair|landing-guard]' >&2; exit 2 ;;
+  *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|category-feature-values|main-image-repair|landing-guard]' >&2; exit 2 ;;
 esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

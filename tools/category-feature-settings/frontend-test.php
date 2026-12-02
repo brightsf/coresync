@@ -210,7 +210,8 @@ namespace {
     same([10, 20], array_keys($filtered), 'ordinary facets follow managed order and allow global off');
     same(true, $design->getVar('coresync_category_feature_settings_managed'), 'exact managed category is exposed to its theme');
     same(0, $filtered[10]->in_filter, 'independent rule leaves native flags untouched');
-    same($native->rows[0], $filtered[20], 'reuse native feature object by ID');
+    same($native->rows[0]->id, $filtered[20]->id, 'reuse native feature identity by ID');
+    same([0, 1], array_column($filtered, 'position'), 'managed positions follow policy without mutating native objects');
     same([[['id' => [10, 40], 'visible' => 1], true]], $native->calls, 'one unpaginated query for missing facet definitions');
     same([20], array_keys($extender->catalogFeatures($oldFacets, (object) ['id' => 8])), 'another category with same definitions follows its own independent flags');
     same([], $extender->catalogFeatures($oldFacets, (object) ['id' => 6]), 'managed empty removes all facets');

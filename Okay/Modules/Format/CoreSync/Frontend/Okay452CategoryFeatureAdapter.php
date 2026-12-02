@@ -34,7 +34,8 @@ final class Okay452CategoryFeatureAdapter implements CategoryFeaturePlatformAdap
         $orderedFeatures = [];
         foreach ($orderedLocalFeatureIds as $featureId) {
             if (isset($features[$featureId])) {
-                $orderedFeatures[$featureId] = $features[$featureId];
+                $orderedFeatures[$featureId] = clone $features[$featureId];
+                $orderedFeatures[$featureId]->position = count($orderedFeatures) - 1;
             }
         }
 

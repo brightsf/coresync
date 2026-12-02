@@ -52,7 +52,7 @@ case "$runtime" in
 esac
 
 container_args=(
-  docker run --rm
+  docker run --rm --network none
   --env PHPRC=/workspace/tools/php74-suite/php.ini
   --env CORESYNC_OKAY_ROOT=/host
   --env "CORESYNC_SKIP_LIST=$skip_list"

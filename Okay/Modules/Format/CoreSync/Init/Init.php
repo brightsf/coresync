@@ -15,14 +15,17 @@ use Okay\Core\Settings;
 use Okay\Entities\BrandsEntity;
 use Okay\Entities\CategoriesEntity;
 use Okay\Entities\FeaturesEntity;
+use Okay\Entities\FeaturesValuesEntity;
 use Okay\Entities\ProductsEntity;
 use Okay\Helpers\CategoriesHelper;
+use Okay\Helpers\FilterHelper;
 use Okay\Helpers\OrdersHelper;
 use Okay\Helpers\ProductsHelper;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsResolver;
 use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Apply\VariantMapBackfill;
 use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureSettingsExtender;
+use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureValuesFilter;
 use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
@@ -666,6 +669,19 @@ class Init extends AbstractInit
         $version = (string) $locator->getService(Config::class)->version;
         if ($version !== '4.5.2' && ($version !== '4.2.1' || !class_exists(Okay421CategoryFeatureAdapter::class))) {
             return;
+        }
+        // Artaz 4.2.1 scopes values by products already and keeps its local availability facet.
+        if ($version === '4.5.2') {
+            $this->registerEntityFilter(
+                FeaturesValuesEntity::class,
+                'coresync_category_features',
+                CategoryFeatureValuesFilter::class,
+                'apply'
+            );
+            $this->registerChainExtension(
+                [FilterHelper::class, 'setFeaturesValuesFilter'],
+                [CategoryFeatureSettingsExtender::class, 'featureValuesFilter']
+            );
         }
         $this->registerChainExtension(
             [CategoriesHelper::class, 'getCatalogFeatures'],

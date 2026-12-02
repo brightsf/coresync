@@ -94,6 +94,37 @@ class FilterSeoExchangeApiIntegration extends DbTestCase
         $this->assertSame([], $map->find(['entity_type' => Contract::ENTITY_FILTER_LANDING]));
     }
 
+    public function testPublishedManagedPolicyCreatesLandingWithoutNativeCategoryFeatureRelation(): void
+    {
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->willReturnCallback(static function ($key) {
+            if ($key === CategoryFeatureSettingsResolver::ENABLED || $key === CategoryFeatureSettingsResolver::READY) {
+                return true;
+            }
+            return [];
+        });
+        $store = $this->createMock(CategoryFeatureSettingsStore::class);
+        $store->method('generation')->willReturn(['version' => 1, 'categories' => [
+            3 => [['feature_id' => 7, 'show_in_filter' => true], ['feature_id' => 8, 'show_in_filter' => true]],
+            4 => [['feature_id' => 7, 'show_in_filter' => true], ['feature_id' => 8, 'show_in_filter' => true]],
+        ]]);
+        $features = $this->createMock(FeaturesEntity::class);
+        $features->method('findOne')->willReturnCallback(static function ($filter) {
+            return (object) ['id' => $filter['id'], 'visible' => 1, 'in_filter' => 0];
+        });
+        $features->expects(self::never())->method('getFeatureCategories');
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->with(FeaturesEntity::class)->willReturn($features);
+        $languages = $this->createMock(ProductContentLanguageCatalog::class);
+        $languages->method('localIdsByHrefLang')->willReturn(['ru' => 1, 'uk' => 2]);
+        $reader = new FilterSeoSiteReader($factory, $languages, new CategoryFeatureSettingsResolver($settings, $store));
+        $result = $this->applier($reader)->apply($this->stage('full'), $this->staging, new MapGateway($this->seedMap()));
+        self::assertSame(4, $result['landings']['created']);
+        self::assertSame(0, $result['landings']['disabled']);
+        self::assertSame(0, $result['landings']['failed']);
+        self::assertSame(4, $this->countRows('SELECT COUNT(*) FROM ok_format__seo_pages'));
+    }
+
     /** Свойства ядра 101 и 102 сведены в местное 7 после применения: прежняя посадочная сохраняется, мета выключается. */
     public function testMergedFeaturesKeepOwnLandingAndDisableMeta(): void
     {
