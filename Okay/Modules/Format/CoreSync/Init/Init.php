@@ -26,6 +26,7 @@ use Okay\Modules\Format\CoreSync\Core\Apply\CategoryFeatureSettingsStore;
 use Okay\Modules\Format\CoreSync\Core\Apply\VariantMapBackfill;
 use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureSettingsExtender;
 use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureValuesFilter;
+use Okay\Modules\Format\SeoFilter\Services\MetaSitemap;
 use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
@@ -669,6 +670,18 @@ class Init extends AbstractInit
         $version = (string) $locator->getService(Config::class)->version;
         if ($version !== '4.5.2' && ($version !== '4.2.1' || !class_exists(Okay421CategoryFeatureAdapter::class))) {
             return;
+        }
+        if (method_exists(MetaSitemap::class, 'catalogFeaturesForCategory')) {
+            $this->registerChainExtension(
+                [MetaSitemap::class, 'catalogFeaturesForCategory'],
+                [CategoryFeatureSettingsExtender::class, 'sitemapFeatures']
+            );
+            if ($version === '4.5.2') {
+                $this->registerChainExtension(
+                    [MetaSitemap::class, 'valuesFilterForCategory'],
+                    [CategoryFeatureSettingsExtender::class, 'sitemapValuesFilter']
+                );
+            }
         }
         // Artaz 4.2.1 scopes values by products already and keeps its local availability facet.
         if ($version === '4.5.2') {

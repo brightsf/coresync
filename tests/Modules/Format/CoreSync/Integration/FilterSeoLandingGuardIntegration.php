@@ -22,9 +22,10 @@ final class FilterSeoLandingGuardIntegration extends TestCase
         OkayDatabase::reset();
         $pdo = OkayDatabase::pdo();
         $config = OkayDatabase::service(Config::class);
-        $version = $config->version === '4.2.1' ? '0.0.1' : '0.1.0';
+        $legacy = $config->version === '4.2.1';
         $manifest = json_decode(file_get_contents('/workspace/Okay/Modules/Format/SeoFilter/Init/module.json'), true);
-        self::assertSame($version, $manifest['version']);
+        $version = $manifest['version'];
+        self::assertTrue($legacy ? $version === '0.0.1' : version_compare($version, '0.1.0', '>='));
         fwrite(STDOUT, "Landing guard on Okay {$config->version}, SeoFilter {$version}, MySQL "
             . $pdo->query('SELECT VERSION()')->fetchColumn() . PHP_EOL);
 

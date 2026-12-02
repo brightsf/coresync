@@ -58,6 +58,33 @@ final class CategoryFeatureValuesTest extends TestCase
         }
     }
 
+    public function testSitemapUsesExplicitCategoryWithoutChangingStorefrontContext(): void
+    {
+        $settings = $this->createMock(Settings::class);
+        $settings->method('get')->willReturnCallback(static function ($key) {
+            return in_array($key, [CategoryFeatureSettingsResolver::ENABLED, CategoryFeatureSettingsResolver::READY], true) ? 1 : [];
+        });
+        $store = $this->createMock(CategoryFeatureSettingsStore::class);
+        $store->method('generation')->willReturn(['version' => 1, 'categories' => [
+            30 => [['feature_id' => 9, 'show_in_filter' => true], ['feature_id' => 7, 'show_in_filter' => false]],
+        ]]);
+        $resolver = new CategoryFeatureSettingsResolver($settings, $store);
+        $adapter = $this->createMock(CategoryFeaturePlatformAdapter::class);
+        $features = [9 => (object)['id' => 9]];
+        $adapter->expects(self::once())->method('catalogFeatures')->with(30, [9], [])->willReturn($features);
+        $design = $this->createMock(Design::class);
+        $design->expects(self::never())->method('assign');
+        $extender = new CategoryFeatureSettingsExtender($resolver, $adapter, $design);
+        self::assertTrue(method_exists($extender, 'sitemapFeatures'), 'Sitemap needs its own explicit policy context');
+        self::assertSame($features, $extender->sitemapFeatures([], (object)['id' => 30]));
+        $native = ['category_id' => [30, 31], 'feature_id' => [9], 'visible' => 1];
+        $managed = $extender->sitemapValuesFilter($native, $native, (object)['id' => 30]);
+        self::assertSame(['category_ids' => [30, 31], 'feature_ids' => [9]], $managed['coresync_category_features']);
+        self::assertArrayNotHasKey('category_id', $managed);
+        self::assertSame($native, $extender->sitemapValuesFilter($native, $native, (object)['id' => 99]));
+        self::assertSame($native, $extender->featureValuesFilter($native), 'Sitemap does not set the mutable storefront category');
+    }
+
     public function routes(): array
     {
         return [['category'], ['category_features']];

@@ -24,6 +24,7 @@ case "${1:-filter-seo}" in
   filter-seo) test_name=FilterSeoExchangeApiIntegration ;;
   category-feature-settings-store) test_name=CategoryFeatureSettingsStoreIntegration ;;
   category-feature-values) test_name=CategoryFeatureValuesIntegration ;;
+  category-feature-meta-sitemap) test_name=CategoryFeatureMetaSitemapIntegration ;;
   main-image-repair) test_name=MainImageRepairIntegration ;;
   landing-guard) test_name=FilterSeoLandingGuardIntegration ;;
   *) echo 'usage: run.sh [filter-seo|category-feature-settings-store|category-feature-values|main-image-repair|landing-guard]' >&2; exit 2 ;;

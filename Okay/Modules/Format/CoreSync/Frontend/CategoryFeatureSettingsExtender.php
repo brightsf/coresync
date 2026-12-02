@@ -48,7 +48,12 @@ final class CategoryFeatureSettingsExtender implements ExtensionInterface
         if ($this->categoryId === null || !isset($filter['category_id'])) {
             return $filter;
         }
-        $rows = $this->resolver->forCategory($this->categoryId);
+        return $this->managedValuesFilter($filter, $this->categoryId);
+    }
+
+    private function managedValuesFilter(array $filter, int $categoryId): array
+    {
+        $rows = $this->resolver->forCategory($categoryId);
         if ($rows === null) {
             return $filter;
         }
@@ -63,6 +68,22 @@ final class CategoryFeatureSettingsExtender implements ExtensionInterface
         unset($filter['category_id']);
 
         return $filter;
+    }
+
+    public function sitemapFeatures(array $nativeFeatures, object $category): array
+    {
+        $categoryId = (int) $category->id;
+        $rows = $this->resolver->forCategory($categoryId);
+        if ($rows === null) {
+            return $nativeFeatures;
+        }
+
+        return $this->adapter->catalogFeatures($categoryId, $this->featureIds($rows, 'show_in_filter'), $nativeFeatures);
+    }
+
+    public function sitemapValuesFilter(array $filter, array $originalFilter, object $category): array
+    {
+        return $this->managedValuesFilter($filter, (int) $category->id);
     }
 
     public function backendCategory($category)
