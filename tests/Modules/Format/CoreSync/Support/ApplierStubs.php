@@ -22,7 +22,15 @@ trait StubMatch
     private function matches(array $row, array $filter): bool
     {
         foreach ($filter as $key => $value) {
-            if (!array_key_exists($key, $row) || (string) $row[$key] !== (string) $value) {
+            if (!array_key_exists($key, $row)) {
+                return false;
+            }
+            // Okay's id => [ids] filter is IN, including inventory ownership readback on replay.
+            if (is_array($value)) {
+                if (!in_array((string) $row[$key], array_map('strval', $value), true)) {
+                    return false;
+                }
+            } elseif ((string) $row[$key] !== (string) $value) {
                 return false;
             }
         }

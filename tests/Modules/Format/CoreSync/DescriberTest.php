@@ -10,6 +10,7 @@ use Okay\Modules\Format\CoreSync\Core\Exceptions\DescribeUnavailableException;
 use Okay\Modules\Format\CoreSync\Core\ManifestValidator;
 use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
 use PHPUnit\Framework\TestCase;
+use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 
 /**
  * Описатель модуля для церемонии подключения (SATFEED-M §B).
@@ -75,6 +76,26 @@ class DescriberTest extends TestCase
         $this->assertFileExists($path, 'vendored-копия describe.schema.json обязана лежать в модуле');
 
         return json_decode((string) file_get_contents($path), true);
+    }
+
+    public function testInventoryReturnContextFollowsInventoryReadiness(): void
+    {
+        foreach ([false, true] as $ready) {
+            $settings = $this->createMock(Settings::class);
+            $settings->method('get')->willReturnCallback(function ($key) use ($ready) {
+                if ($key === VariantInventoryStore::READY) { return $ready; }
+                return $key === Contract::SETTINGS_KEY ? ['storefront_base_url' => self::BASE_URL] : null;
+            });
+            $languages = $this->createMock(Languages::class);
+            $languages->method('getAllLanguages')->willReturn([(object) ['href_lang'=>'ru','id'=>1]]);
+            $describe = new StubbedRouteDescriber($settings, new ManifestValidator(), new ProductContentLanguageCatalog($languages), $this->routePaths);
+            $caps = $describe->describe()['capabilities'];
+            if ($ready) {
+                self::assertSame(['version'=>'1.0.0'], $caps['variant_inventory_return_context'] ?? null);
+            } else {
+                self::assertArrayNotHasKey('variant_inventory_return_context', $caps);
+            }
+        }
     }
 
     public function testDescribeSatisfiesVendoredContractSchema(): void

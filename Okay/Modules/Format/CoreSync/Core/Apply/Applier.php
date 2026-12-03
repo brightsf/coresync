@@ -370,7 +370,7 @@ class Applier
             throw new ManifestException('Для snapshot v2/v3 недоступен сервис Languages');
         }
         if ($this->schemaMajor >= 3) {
-            $this->preflightV3Products($manifest, $stagingDir);
+            $this->preflightV3Products($manifest, $stagingDir, $stats);
         }
         $restoreLanguageId = $this->schemaMajor >= 3 ? (int) $this->languages->getLangId() : null;
         $projection = null;
@@ -799,7 +799,7 @@ class Applier
      *
      * @param array<string, mixed> $manifest
      */
-    private function preflightV3Products(array $manifest, string $stagingDir): void
+    private function preflightV3Products(array $manifest, string $stagingDir, ApplyStats $stats): void
     {
         if ($this->productContentLanguageCatalog === null) {
             throw new ManifestException('Для snapshot v3 недоступен каталог языков контента');
@@ -869,7 +869,8 @@ class Applier
                 function (array $line, int $lineNo, string $rawJson) use (
                     $canonicalLanguages,
                     $allowVariantPriceHold,
-                    &$seenExternalIds
+                    &$seenExternalIds,
+                    $stats
                 ): void {
                     if ($this->schemaMajor === 5 && $this->mediaPreview === null
                         && (!$this->settings->get(VariantInventoryStore::READY) || $this->variantInventoryStore === null)) {
@@ -935,6 +936,16 @@ class Applier
                             throw new ManifestException('Duplicate variant inventory external ID: ' . $variantExternal);
                         }
                         $this->inventoryVariantProducts[$variantExternal] = $externalId;
+                        // Collect once, before hash skips; apply sanitizes the same rows without
+                        // counting again. Invalid links never count as product errors.
+                        $inventoryIssues = [];
+                        VariantInventory::replacement($variant['inventory'], $inventoryIssues);
+                        foreach ($inventoryIssues as $issue) {
+                            $stats->variantInventoryIssuesCount++;
+                            if (count($stats->variantInventoryIssuesSamples) < 20) {
+                                $stats->variantInventoryIssuesSamples[] = ['variant_external_id' => $variantExternal] + $issue;
+                            }
+                        }
                     }
 
                     if ($this->productSourceIdentityValidator->hasIdentifiedProduct($data)) {

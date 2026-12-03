@@ -38,7 +38,7 @@
                                 {else}—{/if}
                             </td>
                             {if $coresync_inventory_origin}
-                                <td><a href="{$coresync_inventory_origin|escape}{$row.core_path|escape}" target="_blank" rel="noopener noreferrer">В b2bCRM</a></td>
+                                <td>{if $row.core_path}<a href="{$coresync_inventory_origin|escape}{$row.core_path|escape}" target="_blank" rel="noopener noreferrer">В b2bCRM</a>{else}—{/if}</td>
                             {/if}
                         </tr>
                     {/foreach}

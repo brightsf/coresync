@@ -506,7 +506,7 @@
                   },
                   "core_path": {
                     "type": "string",
-                    "pattern": "^/(catalog/products/[1-9][0-9]*/edit\\?tab=variants&variant=[1-9][0-9]*|matching\\?match_id=[1-9][0-9]*&supplier_offer_id=[1-9][0-9]*&import_profile_id=[1-9][0-9]*)$"
+                    "description": "Relative core link. Receiver allowlists known routes and isolates invalid links per row with an issue; stock data remains accepted."
                   }
                 }
               }

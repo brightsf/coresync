@@ -54,6 +54,9 @@ class ApplyStats
     /** @var int записи карты, отсутствующие в снапшоте (для held-отчёта) */
     public $absentCount = 0;
 
+    public $variantInventoryIssuesCount = 0;
+    public $variantInventoryIssuesSamples = [];
+
     public $textFieldsOmittedCount = 0;
     public $textFieldsOmittedSamples = [];
 
@@ -150,7 +153,9 @@ class ApplyStats
             'document_files_deferred'   => $this->documentFilesDeferred,
             'document_files_removed'    => $this->documentFilesRemoved,
             'documents_pending'         => $this->documentsPending,
-        ] + ($this->textFieldsOmittedCount > 0 ? ['text_fields_omitted' => [
+        ] + ($this->variantInventoryIssuesCount > 0 ? ['variant_inventory_issues' => [
+            'count' => $this->variantInventoryIssuesCount, 'samples' => $this->variantInventoryIssuesSamples,
+        ]] : []) + ($this->textFieldsOmittedCount > 0 ? ['text_fields_omitted' => [
             'count' => $this->textFieldsOmittedCount, 'samples' => $this->textFieldsOmittedSamples,
         ]] : []) + ($this->variantOldPrice ? [
             'old_price_written' => $this->oldPriceWritten,

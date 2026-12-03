@@ -10,10 +10,16 @@ final class VariantInventory
 {
     public const CAPABILITY = 'variant_inventory';
     public const VERSION = '1.0.0';
+    public const RETURN_CONTEXT_CAPABILITY = 'variant_inventory_return_context';
+    public const RETURN_CONTEXT_VERSION = '1.0.0';
 
-    /** @return array|null Null preserves the last accepted inventory. */
-    public static function replacement($block): ?array
+    /**
+     * @param array $issues Rejected auxiliary links, identified without echoing their contents.
+     * @return array|null Null preserves inventory; an invalid row link becomes null in accepted rows.
+     */
+    public static function replacement($block, array &$issues = []): ?array
     {
+        $issues = [];
         if ($block === ['action' => 'hold']) {
             return null;
         }
@@ -33,12 +39,20 @@ final class VariantInventory
                     && (!is_int($row['quantity']) || $row['quantity'] < 0))
                 || !array_key_exists('observed_at', $row) || ($row['observed_at'] !== null
                     && (!is_string($row['observed_at']) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/D', $row['observed_at'])))
-                || !is_string($row['core_path'] ?? null)
-                || !preg_match('~^/(?:catalog/products/[1-9][0-9]*/edit\?tab=variants&variant=[1-9][0-9]*|matching\?match_id=[1-9][0-9]*&supplier_offer_id=[1-9][0-9]*&import_profile_id=[1-9][0-9]*)$~D', $row['core_path'])) {
+                || !array_key_exists('core_path', $row)) {
                 throw new ManifestException('Invalid variant inventory row');
             }
             if (isset($rows[$row['key']])) {
                 throw new ManifestException('Duplicate variant inventory row identity');
+            }
+            // Stock details remain useful even when an auxiliary return link is invalid.
+            // Never render arbitrary paths, origins, extra keys or reordered query parameters.
+            if (!is_string($row['core_path']) || !preg_match(
+                '~^/(?:catalog/products/[1-9][0-9]*/edit\?tab=variants&variant=[1-9][0-9]*|matching\?match_id=[1-9][0-9]*&supplier_offer_id=[1-9][0-9]*&import_profile_id=[1-9][0-9]*(?:&return_product_id=[1-9][0-9]*)?(?:&return_variant_id=[1-9][0-9]*)?)$~D',
+                $row['core_path']
+            )) {
+                $issues[] = ['code' => 'invalid_core_path', 'row_key' => $row['key']];
+                $row['core_path'] = null;
             }
             $rows[$row['key']] = $row;
         }
