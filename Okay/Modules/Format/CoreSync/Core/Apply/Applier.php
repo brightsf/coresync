@@ -837,6 +837,7 @@ class Applier
         if ($this->schemaMajor === 5) {
             if ($this->v5AdoptionPlan !== null) {
                 $this->v5AdoptionPlan->assertLanguageScope($canonicalLanguages, array_keys($this->productContentLanguageIds));
+                $this->v5AdoptionPlan->assertOptionBaseLanguage($this->manifestLanguage);
             }
             $this->v5LinkLanguageIds = array_intersect_key(
                 $this->productContentLanguageIds,
@@ -1823,7 +1824,7 @@ class Applier
             $found = false;
             foreach ($line['data']['option_records'] as $option) {
                 if ((string) $option['external_id'] !== $optionId) { continue; }
-                if ((string) $option['value'] !== $policy['expected_source']['ru']) {
+                if ((string) $option['value'] !== ($policy['expected_source'][$this->manifestLanguage] ?? null)) {
                     throw new ManifestException('v5 adoption new-option source base/RU differs');
                 }
                 $slug = FeatureValueTranslit::fromValue($option['value']);
@@ -1864,7 +1865,8 @@ class Applier
         if ($valueId === 0) { return; }
         $row = $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$valueId]);
         if ($row === false || (int) ($row->feature_id ?? 0) !== $featureId
-            || (string) ($row->translit ?? '') !== FeatureValueTranslit::fromValue($policy['display']['ru'])) {
+            || (string) ($row->translit ?? '')
+                !== FeatureValueTranslit::fromValue((string) ($policy['expected_source'][$this->manifestLanguage] ?? ''))) {
             throw new ManifestException('v5 adoption new-option physical target drift');
         }
         if (!isset($this->v5OptionAliases[$policy['key']]) && !$this->policyTargetDisplayCurrent(

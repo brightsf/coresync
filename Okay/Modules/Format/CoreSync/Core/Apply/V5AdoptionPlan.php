@@ -39,6 +39,8 @@ final class V5AdoptionPlan
     private $manifestChannelCode;
     /** @var array<string, array<int, array<string, mixed>>> */
     private $featureLinkAdoptions = [];
+    /** @var string|null declared language of the snapshot base value that names created options */
+    private $optionBaseLanguage;
 
     private function __construct(string $digest, array $data)
     {
@@ -50,6 +52,7 @@ final class V5AdoptionPlan
         $this->preserveMappedProductStructure = $data['preserve_mapped_product_structure'] ?? false;
         $this->featureLifecycle = $data['feature_lifecycle'] ?? false;
         $this->manifestChannelCode = $data['manifest_channel_code'] ?? null;
+        $this->optionBaseLanguage = $data['option_base_language'] ?? null;
         $this->parents = [];
         $this->options = [];
         $this->holds = [];
@@ -181,6 +184,30 @@ final class V5AdoptionPlan
         return $this->languages;
     }
 
+    /**
+     * A created option value is named by the snapshot base value, which is written in the manifest
+     * language. The plan proves its physical slots in the declared base language, so that language
+     * must be the manifest language. A legacy plan without the field proved its slots in Russian;
+     * it stays valid for another manifest language only while every created option has the same
+     * Russian and base label, so both proofs name the same slot.
+     */
+    public function assertOptionBaseLanguage(string $manifestLanguage): void
+    {
+        if ($this->optionBaseLanguage !== null) {
+            if ($this->optionBaseLanguage !== $manifestLanguage) {
+                throw new ManifestException('v5 adoption option base language differs from manifest language');
+            }
+            return;
+        }
+        if ($manifestLanguage === 'ru') { return; }
+        foreach ($this->options as $row) {
+            if (!isset($row['create_group']) && !isset($row['share_create_group'])) { continue; }
+            if (($row['expected_source'][$manifestLanguage] ?? null) !== $row['expected_source']['ru']) {
+                throw new ManifestException('v5 adoption created option needs option_base_language for the manifest language');
+            }
+        }
+    }
+
     /** @param string[] $snapshotLanguages @param string[] $receiverLanguages */
     public function assertLanguageScope(array $snapshotLanguages, array $receiverLanguages): void
     {
@@ -192,14 +219,17 @@ final class V5AdoptionPlan
     private static function validate(array $data): void
     {
         self::keys($data, ['schema', 'source_instance', 'channel_code', 'parents', 'options', 'holds', 'preserve_mapped_stock'],
-            ['product_targets', 'preserve_mapped_product_structure', 'feature_lifecycle', 'feature_link_adoptions', 'manifest_channel_code', 'languages']);
+            ['product_targets', 'preserve_mapped_product_structure', 'feature_lifecycle', 'feature_link_adoptions', 'manifest_channel_code', 'languages',
+                'option_base_language']);
         if ($data['schema'] !== 1 || !self::id($data['source_instance']) || !self::id($data['channel_code'])
             || !is_bool($data['preserve_mapped_stock'])
             || (array_key_exists('feature_lifecycle', $data) && !is_bool($data['feature_lifecycle']))
             || (!empty($data['feature_lifecycle']) && !self::id($data['manifest_channel_code'] ?? null))
             || (array_key_exists('manifest_channel_code', $data) && empty($data['feature_lifecycle']))
             || (array_key_exists('preserve_mapped_product_structure', $data)
-                && !is_bool($data['preserve_mapped_product_structure']))) {
+                && !is_bool($data['preserve_mapped_product_structure']))
+            || (array_key_exists('option_base_language', $data)
+                && !in_array($data['option_base_language'], ['ru', 'uk'], true))) {
             throw new ManifestException('v5 adoption plan header invalid');
         }
         foreach (['parents', 'options', 'holds'] as $name) {
@@ -283,7 +313,7 @@ final class V5AdoptionPlan
             }
             $options[$row['key']] = $row;
         }
-        self::newOptionGroups($options, $parents);
+        self::newOptionGroups($options, $parents, $data['option_base_language'] ?? 'ru');
         $holds = [];
         foreach ($data['holds'] as $row) {
             self::keys($row, ['product_external_id', 'key', 'expected_value'], ['existing_local_value_ids']);
@@ -454,7 +484,8 @@ final class V5AdoptionPlan
         }
     }
 
-    private static function newOptionGroups(array $options, array $parents): void
+    /** Physical slots of created values use the snapshot base value, as the receiver writes it. */
+    private static function newOptionGroups(array $options, array $parents, string $baseLanguage): void
     {
         $groups = [];
         $shared = [];
@@ -473,7 +504,7 @@ final class V5AdoptionPlan
                 }
                 $physicalParent = $parentPolicy['local_id'] !== null
                     ? 'id:' . $parentPolicy['local_id'] : 'group:' . ($parentPolicy['create_group'] ?? '');
-                $physicalName = $physicalParent . ':' . FeatureValueTranslit::fromValue($row['expected_source']['ru']);
+                $physicalName = $physicalParent . ':' . FeatureValueTranslit::fromValue($row['expected_source'][$baseLanguage]);
                 if (substr($physicalName, -1) === ':') {
                     throw new ManifestException('v5 adoption shared new-option translit empty');
                 }
@@ -516,7 +547,7 @@ final class V5AdoptionPlan
             if ($parentPolicy !== null) {
                 $physicalParent = $parentPolicy['local_id'] !== null
                     ? 'id:' . $parentPolicy['local_id'] : 'group:' . $parentPolicy['create_group'];
-                $physicalName = $physicalParent . ':' . FeatureValueTranslit::fromValue($sourceRu);
+                $physicalName = $physicalParent . ':' . FeatureValueTranslit::fromValue($row['expected_source'][$baseLanguage]);
                 $owner = 'legacy:' . $group;
                 if (isset($physicalCreateSlots[$physicalName])
                     && $physicalCreateSlots[$physicalName]['owner'] !== $owner
