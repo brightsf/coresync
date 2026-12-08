@@ -1436,6 +1436,8 @@ class Applier
             if(!isset($preferred[$normal])) { $preferred[$normal]=$token; }
         }
         foreach($this->managedTokenWinners($claims) as $token=>$normal) {
+            // PHP turns numeric-string keys into ints; tokens are compared as strings downstream.
+            $token=(string)$token;$normal=(string)$normal;
             if(isset($reserved[$token]) || isset($preferred[$normal])) { continue; }
             $reserved[$token]=$normal;$preferred[$normal]=$token;
         }
@@ -1468,6 +1470,7 @@ class Applier
         usort($ranked,static function(array $a,array $b):int { return $b[0]<=>$a[0] ?: $a[1]<=>$b[1]; });
         $winners=[];$taken=[];
         foreach($ranked as [$count,$id,$token,$normal]) {
+            $token=(string)$token;$normal=(string)$normal;
             if(isset($winners[$token]) || isset($taken[$normal])) { continue; }
             $winners[$token]=$normal;$taken[$normal]=true;
         }

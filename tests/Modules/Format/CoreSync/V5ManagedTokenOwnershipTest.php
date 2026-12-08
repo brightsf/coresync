@@ -102,6 +102,52 @@ final class V5ManagedTokenOwnershipTest extends TestCase
         self::assertSame([], $fv->countCalls);
     }
 
+    public function testNumericManagedTokensStayStringsAndAreNotRewritten(): void
+    {
+        [$applier, $map, $fv] = $this->environment();
+        $fv->seed(500, self::FEATURE, '40', ['ru' => '40', 'uk' => '40']);
+        $fv->seed(501, self::FEATURE, '0', ['ru' => '0', 'uk' => '0']);
+        $line = $this->line(['2' => '40', '3' => '0']);
+        foreach ($line['data']['option_records'] as $option) {
+            $map->recordCreate(Contract::ENTITY_FEATURE_VALUE, '58:' . $option['external_id'],
+                $option['external_id'] === '2' ? 500 : 501, hash('sha256', (string) json_encode($option)));
+        }
+
+        $tokens = $this->tokens($applier, $line);
+        self::assertSame(['58:2' => '40', '58:3' => '0'], $tokens);
+        self::assertSame([], $this->property($applier, 'v5OptionTokenOverrides'));
+        $current = new ReflectionMethod(Applier::class, 'optionTokenCurrent');
+        $current->setAccessible(true);
+        self::assertTrue($current->invoke($applier, '58:2', 500));
+        self::assertTrue($current->invoke($applier, '58:3', 501));
+
+        $this->apply($applier, $line, ['58:2' => true, '58:3' => true]);
+        $this->apply($applier, $line, ['58:2' => true, '58:3' => true]);
+        self::assertSame([], array_values(array_filter($fv->updateCalls, static function (array $call): bool {
+            return array_key_exists('translit', $call[1]);
+        })));
+        self::assertSame('40', $fv->rows[500]['translit']);
+        self::assertSame('0', $fv->rows[501]['translit']);
+    }
+
+    public function testManualNumericTokenStaysAStringForTheSameMeaning(): void
+    {
+        [$applier, , $fv] = $this->environment();
+        $fv->seed(900, self::FEATURE, '50', ['ru' => '50', 'uk' => '50']);
+
+        $tokens = $this->tokens($applier, $this->line(['2' => '50', '3' => '40']));
+        self::assertSame(['58:2' => '50', '58:3' => '40'], $tokens);
+        self::assertSame([], $this->property($applier, 'v5OptionTokenOverrides'));
+    }
+
+    private function property(Applier $applier, string $name)
+    {
+        $property = new ReflectionProperty(Applier::class, $name);
+        $property->setAccessible(true);
+
+        return $property->getValue($applier);
+    }
+
     private function tokens(Applier $applier, array $line): array
     {
         $this->set($applier, 'v5Features', ['58' => $line]);

@@ -17,6 +17,8 @@ final class LocalizedFeatureValuesStub
     public $productValues = [];
     /** @var list<array<int, int>> */
     public $countCalls = [];
+    /** @var list<array{0:int, 1:array<string, mixed>}> */
+    public $updateCalls = [];
     /** @var callable(): int */
     private $language;
     /** @var int */
@@ -61,6 +63,7 @@ final class LocalizedFeatureValuesStub
         if (!isset($this->rows[(int) $id])) {
             return true;
         }
+        $this->updateCalls[] = [(int) $id, $object];
         if (array_key_exists('value', $object)) {
             $this->labels[(int) $id][($this->language)()] = (string) $object['value'];
             unset($object['value']);

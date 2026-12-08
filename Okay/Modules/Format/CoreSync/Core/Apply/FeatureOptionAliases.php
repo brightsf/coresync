@@ -36,7 +36,8 @@ final class FeatureOptionAliases
             if(in_array($option['external_id'],$excludedIds,true)) { continue; }
             $identity=FeatureValueIdentity::normalize($option['value']);
             if(!isset($identities[$identity])) {
-                $token=$preferred[$identity]??FeatureValueTranslit::fromValue($option['value']);
+                // Array keys and values may hold numeric tokens as ints; a token is always a string.
+                $token=(string)($preferred[$identity]??FeatureValueTranslit::fromValue($option['value']));
                 if (isset($preferred[$identity],$occupied[$token]) && $occupied[$token]!==$identity) {
                     throw new \Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException('protected feature value token is ambiguous');
                 }
@@ -48,7 +49,7 @@ final class FeatureOptionAliases
                 }
                 $identities[$identity]=$token;$occupied[$token]=$identity;
             }
-            $tokens[$option['external_id']]=$identities[$identity];
+            $tokens[$option['external_id']]=(string)$identities[$identity];
         }
         return $tokens;
     }
