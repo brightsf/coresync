@@ -1412,21 +1412,66 @@ class Applier
         if($id===null || $id<1) { return [[],[]]; }
         if(method_exists($this->featuresValuesEntity,'noLimit')) { $this->featuresValuesEntity->noLimit(); }
         $rows=$this->map->findEntityRows($this->featuresValuesEntity,['feature_id'=>$id]);
-        $reserved=[];$preferred=[];
+        $reserved=[];$preferred=[];$claims=[];
         foreach($rows as $row) {
             $owners=$this->map->findByLocalId(Contract::ENTITY_FEATURE_VALUE,(int)$row->id);
-            $automatic=$owners!==[];
+            $automatic=$owners!==[];$identities=[];
             foreach($owners as $owner) {
                 $key=(string)$owner->external_id;
                 if(!isset($records[$key]) || in_array($records[$key]['external_id'],$excluded,true)) { $automatic=false;break; }
+                $identities[FeatureValueIdentity::normalize($records[$key]['value'])]=true;
             }
-            if($automatic || (string)$row->translit==='') { continue; }
+            if($automatic) {
+                // A managed row keeps its URL; a row merged across meanings is left to the split repair.
+                $current=(string)($row->translit??'');
+                if($current!=='' && count($identities)===1) {
+                    $claims[$current][(int)$row->id]=(string)array_key_first($identities);
+                }
+                continue;
+            }
+            if((string)$row->translit==='') { continue; }
             $token=(string)$row->translit;$normal=FeatureValueIdentity::normalize((string)$row->value);
             if(isset($reserved[$token]) && $reserved[$token]!==$normal) { $reserved[$token]="\0multiple protected meanings"; }
             else { $reserved[$token]=$normal; }
             if(!isset($preferred[$normal])) { $preferred[$normal]=$token; }
         }
+        foreach($this->managedTokenWinners($claims) as $token=>$normal) {
+            if(isset($reserved[$token]) || isset($preferred[$normal])) { continue; }
+            $reserved[$token]=$normal;$preferred[$normal]=$token;
+        }
         return [$reserved,$preferred];
+    }
+
+    /**
+     * One native token per existing managed meaning. When existing rows of different meanings share
+     * a token, the row with more product links keeps it, ties go to the smaller local ID; the losing
+     * meaning is suffixed like any other collision. A meaning keeps its first token in that order.
+     *
+     * @param array<string, array<int, string>> $claims token => local value ID => normalized meaning
+     * @return array<string, string> token => winning normalized meaning
+     */
+    private function managedTokenWinners(array $claims): array
+    {
+        $links=[];$contested=[];
+        foreach($claims as $rows) {
+            if(count(array_unique($rows))>1) { $contested=array_merge($contested,array_keys($rows)); }
+        }
+        if($contested!==[]) {
+            foreach((array)$this->featuresValuesEntity->countProductsByValueId(array_values(array_unique($contested))) as $id=>$row) {
+                $links[(int)($row->value_id ?? $id)]=(int)($row->count ?? 0);
+            }
+        }
+        $ranked=[];
+        foreach($claims as $token=>$rows) {
+            foreach($rows as $id=>$normal) { $ranked[]=[$links[$id]??0,$id,(string)$token,$normal]; }
+        }
+        usort($ranked,static function(array $a,array $b):int { return $b[0]<=>$a[0] ?: $a[1]<=>$b[1]; });
+        $winners=[];$taken=[];
+        foreach($ranked as [$count,$id,$token,$normal]) {
+            if(isset($winners[$token]) || isset($taken[$normal])) { continue; }
+            $winners[$token]=$normal;$taken[$normal]=true;
+        }
+        return $winners;
     }
 
     private function v5OptionToken(string $key,string $value): string
