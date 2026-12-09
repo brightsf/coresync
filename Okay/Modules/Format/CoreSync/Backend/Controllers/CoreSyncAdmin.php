@@ -574,12 +574,6 @@ class CoreSyncAdmin extends IndexAdmin
     }
 
     /**
-     * Поле формы в МиБ (целое 1..65536). Пусто или мусор: прежнее значение (или по умолчанию).
-     *
-     * @param array<string, mixed> $post
-     * @param array<string, mixed> $current
-     */
-    /**
      * Поле лимита памяти прогона в форме не редактируется (задаётся в настройках модуля напрямую),
      * поэтому сохранение формы переносит его как есть, а не стирает.
      *
@@ -593,6 +587,12 @@ class CoreSyncAdmin extends IndexAdmin
             : [];
     }
 
+    /**
+     * Поле формы в МиБ (целое 1..65536). Пусто или мусор: прежнее значение (или по умолчанию).
+     *
+     * @param array<string, mixed> $post
+     * @param array<string, mixed> $current
+     */
     private function documentsMaxBytes(array $post, array $current): int
     {
         $raw = trim((string) ($post['documents_max_mib'] ?? ''));

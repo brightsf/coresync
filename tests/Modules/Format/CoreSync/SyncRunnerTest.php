@@ -369,6 +369,7 @@ class SyncRunnerTest extends TestCase
             'настройка 2048M'               => ['768M', ['run_memory_limit' => '2048M'], '2048M', false],
             'неразбираемая настройка'       => ['768M', ['run_memory_limit' => 'много'], '1536M', true],
             'пустая настройка = дефолт'     => ['768M', ['run_memory_limit' => ''], '1536M', false],
+            'переполнение = дефолт'         => ['768M', ['run_memory_limit' => '99999999999G'], '1536M', true],
         ];
     }
 
@@ -405,6 +406,11 @@ class SyncRunnerTest extends TestCase
         $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => '-1']));
         $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => '0']));
         $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => ['2G']]));
+        // PHP 7.4: умножение переполнялось во float, ?int бросал TypeError и обрывал прогон.
+        $this->assertNull(Contract::memoryLimitBytes('99999999999G'));
+        $this->assertNull(Contract::memoryLimitBytes('9999999999999999999'));
+        $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => '99999999999G']));
+        $this->assertNull(Contract::raisedMemoryLimit('99999999999G', '1536M'));
     }
 
     public function testSecondRunUnderLiveLockIsSkipped(): void

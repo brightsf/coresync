@@ -2,6 +2,7 @@
 
 namespace Okay\Modules\Format\CoreSync\Console;
 
+use Okay\Core\Config;
 use Okay\Core\Console\Command;
 use Okay\Core\EntityFactory;
 use Okay\Core\Modules\Modules;
@@ -35,9 +36,15 @@ abstract class CoreSyncCommand extends Command
         return $this->entityFactory()->get(CoreSyncJobsEntity::class);
     }
 
+    /**
+     * Замок прогона из сервисов ядра, не из DI модуля: rebind, reapply и retry-images проверяют
+     * живость до startEnabledModules(), а сервисы модуля попадают в контейнер только при старте
+     * модулей (getService(LockHelper::class) бросал ServiceNotFoundException). Каталог замка
+     * считается из root_dir и совпадает с замком прогона.
+     */
     protected function lockHelper(): LockHelper
     {
-        return $this->serviceLocator->getService(LockHelper::class);
+        return new LockHelper($this->serviceLocator->getService(Config::class), $this->logger());
     }
 
     /**

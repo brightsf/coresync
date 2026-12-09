@@ -354,10 +354,14 @@ class Contract
         return $currentBytes < $targetBytes ? $target : null;
     }
 
-    /** Байты из записи php.ini (`768M`, `2G`, `1048576K`, `805306368`, `-1`); иначе null. */
+    /**
+     * Байты из записи php.ini (`768M`, `2G`, `1048576K`, `805306368`, `-1`); иначе null. Число не
+     * длиннее 18 цифр, а результат с суффиксом, вышедший за int, тоже null: на PHP 7.4 умножение
+     * переполняется во float, и объявленный ?int бросал TypeError, обрывая каждый прогон.
+     */
     public static function memoryLimitBytes(string $value): ?int
     {
-        if (!preg_match('/^(-?\d+)([kmg]?)$/i', trim($value), $m)) {
+        if (!preg_match('/^(-?\d{1,18})([kmg]?)$/i', trim($value), $m)) {
             return null;
         }
         $bytes = (int) $m[1];
@@ -372,7 +376,7 @@ class Contract
                 $bytes *= 1024;
         }
 
-        return $bytes;
+        return is_int($bytes) ? $bytes : null;
     }
 
     /** Статусы job'а (M2 добавил applying/applied/held; M3 — bound для bind-фазы). */
