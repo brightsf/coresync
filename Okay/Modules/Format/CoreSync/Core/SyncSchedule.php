@@ -27,6 +27,8 @@ final class SyncSchedule
     const NAME = 'CoreSync snapshot pull';
     const TIME = '*/30 * * * *';
     const TIMEOUT = 3600;
+    const RECOVERY_NAME = 'CoreSync run recovery';
+    const RECOVERY_TIME = '* * * * *';
 
     /** @param string $time расписание; параметр для тестов, витрина берёт {@see self::TIME} */
     public static function build(string $rootDir, string $time = self::TIME): Schedule
@@ -42,6 +44,30 @@ final class SyncSchedule
 
         return (new Schedule($command))
             ->name(self::NAME)
+            ->time($time)
+            ->overlap(false)
+            ->timeout(self::TIMEOUT);
+    }
+
+    /**
+     * Минутная задача восстановления (1.10.10). В режиме `run_trigger=core` прогон идёт фоновым
+     * процессом из cgroup apache и гибнет вместе с ним (рестарт apache). Тянущая задача ходит раз в
+     * 30 минут, эта каждую минуту и запускает run() только при отложенном пинке или строке-сироте
+     * ({@see SyncRunner::runRecoveryTick()}); в режиме `cron` ничего не делает. Замок планировщика у
+     * неё свой: исходник замыкания другой, и в статических переменных есть метка задачи, поэтому
+     * идущая тянущая задача её не глушит (и наоборот), а замок прогона разруливает обе.
+     */
+    public static function buildRecovery(string $rootDir, string $time = self::RECOVERY_TIME): Schedule
+    {
+        $instance = self::instanceKey($rootDir);
+        $task = 'recovery';
+
+        $command = static function (SyncRunner $runner) use ($instance, $task): string {
+            return $runner->runRecoveryTick();
+        };
+
+        return (new Schedule($command))
+            ->name(self::RECOVERY_NAME)
             ->time($time)
             ->overlap(false)
             ->timeout(self::TIMEOUT);

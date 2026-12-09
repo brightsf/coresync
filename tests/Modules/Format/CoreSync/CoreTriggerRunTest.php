@@ -80,13 +80,82 @@ class CoreTriggerRunTest extends TestCase
         $retention->expects(self::never())->method('cleanup');
         $exchange = $this->createMock(ExchangeRetentionManager::class);
         $exchange->expects(self::never())->method('cleanupTick');
-        $settings = $this->settings(['run_trigger' => 'core'], 1);
+        $settings = $this->settings(['run_trigger' => 'core'], 0);
         $settings->expects(self::never())->method('set');
+        $this->jobs->seedRow(['status' => Contract::STATUS_APPLIED, 'snapshot_version' => 5]);
 
         $runner = $this->runner($settings, $http, $lock, $this->createMock(SnapshotDownloader::class),
             $this->createMock(Applier::class), $updater, $retention, $exchange);
 
         $this->assertSame(SyncRunner::OUTCOME_DISABLED_BY_TRIGGER, $runner->runScheduled());
+        $this->assertSame(SyncRunner::OUTCOME_DISABLED_BY_TRIGGER, $runner->runRecoveryTick());
+    }
+
+    /**
+     * 1.10.10, страховка в режиме core: прогон, убитый вместе с apache, поднимает тик крона, если
+     * стоит отложенный пинок или осталась строка running/applying. Оба входа: тянущая задача
+     * (runScheduled, раз в 30 минут) и минутная задача восстановления (runRecoveryTick).
+     * Kill-проба: вернуть в режиме core безусловный DISABLED_BY_TRIGGER -> красный.
+     */
+    public function testCoreModeTickRunsOnPendingPingOrOrphanRow(): void
+    {
+        foreach (['runScheduled', 'runRecoveryTick'] as $entry) {
+            foreach (['pending', 'orphan'] as $reason) {
+                $this->jobs = new JobsEntityStub();
+                $manifest = $this->manifest();
+                $this->jobs->lastAppliedVersion = $manifest['snapshot_version'];
+                if ($reason === 'orphan') {
+                    $this->jobs->seedRow([
+                        'status' => Contract::STATUS_APPLYING, 'phase' => Contract::PHASE_APPLY,
+                        'snapshot_version' => $manifest['snapshot_version'],
+                    ]);
+                }
+                $seen = null;
+                $http = $this->createMock(SnapshotHttpClient::class);
+                $http->method('fetchManifest')->willReturnCallback(static function () use ($manifest, &$seen): string {
+                    $seen = (string) ini_get('memory_limit');
+
+                    return (string) json_encode($manifest);
+                });
+                $lock = $this->createMock(LockHelper::class);
+                $lock->expects(self::once())->method('acquire')->willReturn(true);
+                $applier = $this->createMock(Applier::class);
+                $applier->method('deferredDocumentFiles')->willReturn([]);
+
+                $runner = $this->runner($this->settings(['run_trigger' => 'core'], $reason === 'pending' ? 1 : 0),
+                    $http, $lock, $this->createMock(SnapshotDownloader::class), $applier);
+
+                $previous = (string) ini_get('memory_limit');
+                try {
+                    ini_set('memory_limit', '768M');
+                    $this->assertSame(SyncRunner::OUTCOME_STARTED, $runner->{$entry}(), $entry . '/' . $reason);
+                } finally {
+                    ini_set('memory_limit', $previous);
+                }
+                $this->assertFalse($this->jobs->hasActiveRun(), 'сирота закрыта прогоном');
+                $this->assertSame('1536M', $seen, $entry . ' идёт через run(): лимит памяти поднят');
+            }
+        }
+    }
+
+    /** Минутная задача восстановления в режиме cron не делает ничего: тянет задача раз в 30 минут. */
+    public function testRecoveryTickInCronModeDoesNothing(): void
+    {
+        foreach ([[], ['run_trigger' => 'cron']] as $override) {
+            $this->jobs = new JobsEntityStub();
+            $this->jobs->seedRow(['status' => Contract::STATUS_APPLYING, 'snapshot_version' => 5]);
+            $http = $this->createMock(SnapshotHttpClient::class);
+            $http->expects(self::never())->method('fetchManifest');
+            $lock = $this->createMock(LockHelper::class);
+            $lock->expects(self::never())->method('acquire');
+            $settings = $this->settings($override, 1);
+            $settings->expects(self::never())->method('set');
+
+            $runner = $this->runner($settings, $http, $lock, $this->createMock(SnapshotDownloader::class),
+                $this->createMock(Applier::class));
+
+            $this->assertSame(SyncRunner::OUTCOME_DISABLED_BY_TRIGGER, $runner->runRecoveryTick());
+        }
     }
 
     /** Режим `cron` (явный и по умолчанию): тик крона это прежний run(). */

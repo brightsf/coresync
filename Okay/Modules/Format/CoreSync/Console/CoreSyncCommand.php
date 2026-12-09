@@ -6,6 +6,7 @@ use Okay\Core\Console\Command;
 use Okay\Core\EntityFactory;
 use Okay\Core\Modules\Modules;
 use Okay\Core\Settings;
+use Okay\Modules\Format\CoreSync\Core\LockHelper;
 use Okay\Modules\Format\CoreSync\Core\Ops\ResetCeremony;
 use Okay\Modules\Format\CoreSync\Entities\CoreSyncJobsEntity;
 use Psr\Log\LoggerInterface;
@@ -32,6 +33,20 @@ abstract class CoreSyncCommand extends Command
     protected function jobs(): CoreSyncJobsEntity
     {
         return $this->entityFactory()->get(CoreSyncJobsEntity::class);
+    }
+
+    protected function lockHelper(): LockHelper
+    {
+        return $this->serviceLocator->getService(LockHelper::class);
+    }
+
+    /**
+     * Идёт ли прогон: строка running/applying И занятый замок прогона. Строка без держателя замка
+     * осталась от процесса, убитого без итога, и команду не блокирует (1.10.10).
+     */
+    protected function runIsActive(): bool
+    {
+        return $this->jobs()->hasActiveRun() && $this->lockHelper()->isBusy();
     }
 
     protected function resetCeremony(): ResetCeremony

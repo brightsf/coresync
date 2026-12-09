@@ -22,7 +22,7 @@ class RebindCommand extends CoreSyncCommand
         }
 
         try {
-            if ($this->jobs()->hasActiveRun()) {
+            if ($this->runIsActive()) {
                 return $this->refuse('Refused: CoreSync has an active run; no state was changed.');
             }
             if (!Contract::isEnabled($this->settings()->get(Contract::SETTINGS_KEY))) {

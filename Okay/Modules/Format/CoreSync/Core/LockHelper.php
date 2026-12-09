@@ -92,6 +92,38 @@ class LockHelper
         return $this->lastFailure;
     }
 
+    /**
+     * Неразрушающая проба: держит ли замок прогона кто-то прямо сейчас. Берёт замок неблокирующе
+     * отдельным экземпляром и сразу отпускает, поэтому собственное состояние helper'а не меняется.
+     * Нужна для живости прогона: строка job в статусе running/applying без держателя замка это
+     * сирота процесса, убитого ОС (flock снимается при гибели процесса), а не идущий прогон.
+     * Fail-closed: недоступный каталог замка считается занятым.
+     */
+    public function isBusy(): bool
+    {
+        try {
+            if ($this->lock !== null && $this->lock->isAcquired()) {
+                return true;
+            }
+            $probe = $this->createLock();
+            if (!$probe->acquire(false)) {
+                return true;
+            }
+            $probe->release();
+
+            return false;
+        } catch (\Throwable $e) {
+            if ($this->logger !== null) {
+                $this->logger->error(
+                    'CoreSync: каталог замка недоступен, прогон считается идущим — '
+                    . $this->lockDir() . ': ' . $e->getMessage()
+                );
+            }
+
+            return true;
+        }
+    }
+
     public function release(): void
     {
         if ($this->lock !== null && $this->lock->isAcquired()) {
@@ -111,15 +143,21 @@ class LockHelper
     private function lock(): LockInterface
     {
         if ($this->lock === null) {
-            $dir = $this->lockDir();
-            if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
-                throw new \RuntimeException('не удалось создать каталог замка');
-            }
-
-            $this->lock = (new LockFactory(new FlockStore($dir)))->createLock(self::RESOURCE, 3600);
+            $this->lock = $this->createLock();
         }
 
         return $this->lock;
+    }
+
+    /** @throws \RuntimeException каталог замка не создать */
+    private function createLock(): LockInterface
+    {
+        $dir = $this->lockDir();
+        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new \RuntimeException('не удалось создать каталог замка');
+        }
+
+        return (new LockFactory(new FlockStore($dir)))->createLock(self::RESOURCE, 3600);
     }
 
     private function logUnavailable(\Throwable $e): void

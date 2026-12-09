@@ -6,6 +6,7 @@ use Okay\Core\Console\Command;
 use Okay\Core\EntityFactory;
 use Okay\Core\Settings;
 use Okay\Modules\Format\CoreSync\Core\Contract;
+use Okay\Modules\Format\CoreSync\Core\LockHelper;
 use Okay\Modules\Format\CoreSync\Console\ReapplyCommand;
 use Okay\Modules\Format\CoreSync\Console\RebindCommand;
 use Okay\Modules\Format\CoreSync\Console\RetryImagesCommand;
@@ -78,11 +79,12 @@ class CoreSyncConsoleCommandTest extends TestCase
 
         $command = $this->getMockBuilder(RebindCommand::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'resetCeremony', 'logger'])
+            ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'resetCeremony', 'logger', 'lockHelper'])
             ->getMock();
         $command->expects($this->never())->method('startEnabledModules');
         $command->expects($this->never())->method('settings');
         $command->method('jobs')->willReturn($jobs);
+        $command->method('lockHelper')->willReturn($this->runLock(true));
         $command->method('resetCeremony')->willReturn($ceremony);
         $command->method('logger')->willReturn($logger);
 
@@ -210,11 +212,12 @@ class CoreSyncConsoleCommandTest extends TestCase
 
         $command = $this->getMockBuilder(ReapplyCommand::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'resetCeremony', 'logger'])
+            ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'resetCeremony', 'logger', 'lockHelper'])
             ->getMock();
         $command->expects($this->never())->method('startEnabledModules');
         $command->expects($this->never())->method('settings');
         $command->method('jobs')->willReturn($jobs);
+        $command->method('lockHelper')->willReturn($this->runLock(true));
         $command->method('resetCeremony')->willReturn($ceremony);
         $command->method('logger')->willReturn($logger);
 
@@ -308,12 +311,13 @@ class CoreSyncConsoleCommandTest extends TestCase
 
         $command = $this->getMockBuilder(RetryImagesCommand::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'entityFactory', 'resetCeremony', 'logger'])
+            ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'entityFactory', 'resetCeremony', 'logger', 'lockHelper'])
             ->getMock();
         $command->expects($this->never())->method('startEnabledModules');
         $command->expects($this->never())->method('settings');
         $command->expects($this->never())->method('entityFactory');
         $command->method('jobs')->willReturn($jobs);
+        $command->method('lockHelper')->willReturn($this->runLock(true));
         $command->method('resetCeremony')->willReturn($ceremony);
         $command->method('logger')->willReturn($logger);
 
@@ -520,6 +524,60 @@ class CoreSyncConsoleCommandTest extends TestCase
         self::assertSame(['pending' => 3, 'done' => 11, 'failed' => 3], $payload['images'] ?? null);
         self::assertArrayNotHasKey('token', $payload);
         self::assertStringNotContainsString('must-not-leak', $display);
+    }
+
+    /**
+     * 1.10.10: строка running/applying осталась от убитого процесса, замок прогона свободен. Это не
+     * идущий прогон: rebind, reapply и retry-images не отказывают. Kill-проба: вернуть в командах
+     * голый hasActiveRun() -> красный.
+     */
+    public function testOrphanRowWithFreeLockDoesNotBlockDestructiveCommands(): void
+    {
+        foreach ([
+            [RebindCommand::class, 'rebind', 'rebind completed'],
+            [ReapplyCommand::class, 'reapply', 'reapply completed'],
+            [RetryImagesCommand::class, 'retryFailedImages', 'retry-images completed'],
+        ] as [$class, $operation, $done]) {
+            $jobs = $this->createMock(CoreSyncJobsEntity::class);
+            $jobs->method('hasActiveRun')->willReturn(true);
+            $settings = $this->createMock(Settings::class);
+            $settings->method('get')->willReturn(['enabled' => 1]);
+            $ceremony = $this->createMock(ResetCeremony::class);
+            $ceremony->expects($this->once())->method($operation);
+            $images = $this->createMock(CoreSyncImagesEntity::class);
+            $images->method('countByState')->willReturn([]);
+            $categoryImages = $this->createMock(CoreSyncCategoryImagesEntity::class);
+            $categoryImages->method('countByState')->willReturn([]);
+            $factory = $this->createMock(EntityFactory::class);
+            $factory->method('get')->willReturnCallback(
+                static function (string $entity) use ($images, $categoryImages) {
+                    return $entity === CoreSyncImagesEntity::class ? $images : $categoryImages;
+                }
+            );
+
+            $command = $this->getMockBuilder($class)
+                ->disableOriginalConstructor()
+                ->onlyMethods(['startEnabledModules', 'settings', 'jobs', 'entityFactory', 'resetCeremony', 'logger', 'lockHelper'])
+                ->getMock();
+            $command->method('settings')->willReturn($settings);
+            $command->method('jobs')->willReturn($jobs);
+            $command->method('entityFactory')->willReturn($factory);
+            $command->method('resetCeremony')->willReturn($ceremony);
+            $command->method('lockHelper')->willReturn($this->runLock(false));
+
+            [$exitCode, $display] = $this->executeCommand($command, true);
+
+            self::assertSame(0, $exitCode, $class . ': ' . $display);
+            self::assertStringContainsString($done, $display);
+        }
+    }
+
+    private function runLock(bool $busy): LockHelper
+    {
+        $lock = $this->createMock(LockHelper::class);
+        $lock->method('isBusy')->willReturn($busy);
+
+        return $lock;
     }
 
     /** @return array{0:int,1:string} */

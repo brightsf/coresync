@@ -9,6 +9,7 @@ use Okay\Core\Settings;
 use Okay\Modules\Format\CoreSync\Core\BackgroundRun;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\Describer;
+use Okay\Modules\Format\CoreSync\Core\LockHelper;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
 use Okay\Modules\Format\CoreSync\Core\Orders\OrdersSyncGateway;
 use Okay\Modules\Format\CoreSync\Core\SyncRunner;
@@ -49,7 +50,8 @@ class PingController
         Describer $describer,
         ?LoggerInterface $logger = null,
         ?OrdersSyncGateway $ordersGateway = null,
-        ?BackgroundRun $backgroundRun = null
+        ?BackgroundRun $backgroundRun = null,
+        ?LockHelper $runLock = null
     ) {
         if (!$request->method('POST')) {
             return $this->deny($response);
@@ -150,7 +152,7 @@ class PingController
         /** @var CoreSyncJobsEntity $jobsEntity */
         $jobsEntity = $entityFactory->get(CoreSyncJobsEntity::class);
 
-        if ($jobsEntity->hasActiveRun()) {
+        if ($this->runIsAlive($jobsEntity, $runLock, $logger)) {
             // Прогон уже идёт → не плодим второй, помечаем «обслужить следующим».
             $this->markPending($settings);
             $this->log($logger, 'info', 'CoreSync ping: валиден, прогон идёт — запланирован следующий');
@@ -205,6 +207,27 @@ class PingController
         $this->log($logger, 'error', 'CoreSync ping: фоновый прогон не запущен (run_trigger=core) — ' . $reason);
 
         return $this->json($response->setStatusCode(500), ['ok' => false, 'error' => 'background_run_unavailable']);
+    }
+
+    /**
+     * Живость прогона (1.10.10): строка running/applying И занятый замок прогона. Строка без
+     * держателя замка осталась от процесса, убитого без итога (рестарт apache убивает фоновый
+     * прогон вместе с cgroup): такой прогон не идёт, пинок продолжает по своему режиму, а строку
+     * закроет failed сам прогон под замком ({@see SyncRunner::run()}). Без сервиса замка (старый
+     * DI) живость считается по строке, как до 1.10.10 (fail-closed).
+     */
+    private function runIsAlive(CoreSyncJobsEntity $jobsEntity, ?LockHelper $runLock, ?LoggerInterface $logger): bool
+    {
+        if (!$jobsEntity->hasActiveRun()) {
+            return false;
+        }
+        if ($runLock === null || $runLock->isBusy()) {
+            return true;
+        }
+        $this->log($logger, 'warning', 'CoreSync ping: строка прогона активна, но замок свободен — '
+            . 'прогон прерван, запускаем заново');
+
+        return false;
     }
 
     /**

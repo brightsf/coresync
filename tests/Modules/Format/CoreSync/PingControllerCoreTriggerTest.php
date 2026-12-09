@@ -203,6 +203,70 @@ class PingControllerCoreTriggerTest extends TestCase
         $this->assertStringNotContainsString('pwn-marker', implode("\n", array_merge($background->launched, $background->probes)));
     }
 
+    /**
+     * 1.10.10, инцидент ewo 09.12: строка applying осталась от убитого процесса, замок прогона
+     * свободен. Пинок не считает такой прогон идущим: режим core запускает фоновый прогон, режим
+     * cron гонит run() в запросе. Kill-проба: вернуть в PingController голый hasActiveRun() -> красный.
+     */
+    public function testOrphanRowWithFreeLockDoesNotBlockThePing(): void
+    {
+        $background = $this->background();
+        $runner = $this->createMock(SyncRunner::class);
+        $runner->expects($this->never())->method('run');
+
+        $this->ping(['run_trigger' => 'core', 'php_cli_path' => self::PHP], $runner, $background, true,
+            null, null, $this->runLock(false));
+
+        $this->assertSame(['ok' => true, 'action' => 'spawned'], $this->captured);
+        $this->assertCount(1, $background->launched);
+        $this->assertNotContains([Contract::SETTINGS_PING_PENDING_KEY, 1], $this->sets);
+        $this->assertTrue($this->logged('warning', 'замок свободен'), 'сирота видна оператору в логе');
+
+        $runner = $this->createMock(SyncRunner::class);
+        $runner->expects($this->once())->method('run');
+        $this->ping(['run_trigger' => 'cron'], $runner, $this->background(), true, null, null, $this->runLock(false));
+
+        $this->assertSame(['ok' => true, 'action' => 'started'], $this->captured);
+    }
+
+    /** Строка applying и замок занят: прогон жив, пинок ставит pending в обоих режимах. */
+    public function testActiveRowWithBusyLockSchedulesTheNextRun(): void
+    {
+        foreach (['core', 'cron'] as $trigger) {
+            $background = $this->background();
+            $runner = $this->createMock(SyncRunner::class);
+            $runner->expects($this->never())->method('run');
+
+            $this->ping(['run_trigger' => $trigger, 'php_cli_path' => self::PHP], $runner, $background, true,
+                null, null, $this->runLock(true));
+
+            $this->assertSame(['ok' => true, 'action' => 'scheduled'], $this->captured, $trigger);
+            $this->assertSame([], $background->launched, $trigger);
+            $this->assertContains([Contract::SETTINGS_PING_PENDING_KEY, 1], $this->sets, $trigger);
+        }
+    }
+
+    /** Без активных строк замок не пробуется: путь прежний. */
+    public function testNoActiveRowDoesNotProbeTheLock(): void
+    {
+        $lock = $this->createMock(LockHelper::class);
+        $lock->expects($this->never())->method('isBusy');
+        $background = $this->background();
+
+        $this->ping(['run_trigger' => 'core', 'php_cli_path' => self::PHP],
+            $this->createMock(SyncRunner::class), $background, false, null, null, $lock);
+
+        $this->assertSame(['ok' => true, 'action' => 'spawned'], $this->captured);
+    }
+
+    private function runLock(bool $busy): LockHelper
+    {
+        $lock = $this->createMock(LockHelper::class);
+        $lock->method('isBusy')->willReturn($busy);
+
+        return $lock;
+    }
+
     private function background(?MockObject $lock = null): RecordingBackgroundRun
     {
         if ($lock === null) {
@@ -224,7 +288,8 @@ class PingControllerCoreTriggerTest extends TestCase
         ?RecordingBackgroundRun $background,
         bool $activeRun = false,
         ?string $body = null,
-        ?string $signature = null
+        ?string $signature = null,
+        ?LockHelper $runLock = null
     ): void {
         $body = $body ?? (string) json_encode(['channel_code' => 'demo', 'snapshot_version' => 7]);
         $_SERVER['HTTP_X_SATELLITE_SIGNATURE'] = $signature ?? hash_hmac('sha256', $body, self::TOKEN);
@@ -284,7 +349,8 @@ class PingControllerCoreTriggerTest extends TestCase
             $this->createMock(Describer::class),
             $logger,
             null,
-            $background
+            $background,
+            $runLock
         );
     }
 

@@ -31,7 +31,7 @@ class RetryImagesCommand extends CoreSyncCommand
         }
 
         try {
-            if ($this->jobs()->hasActiveRun()) {
+            if ($this->runIsActive()) {
                 return $this->refuse('Refused: CoreSync has an active run; no state was changed.');
             }
 

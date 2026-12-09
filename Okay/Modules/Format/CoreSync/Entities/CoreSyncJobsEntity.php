@@ -131,8 +131,10 @@ class CoreSyncJobsEntity extends Entity
     }
 
     /**
-     * Есть ли прямо сейчас активный (не завершённый) прогон — для приёмника пинка (SAT-RT §0.2):
-     * пинок во время прогона не запускает второй, а помечает «обслужить следующим».
+     * Есть ли строка активного (не завершённого) прогона. Сама по себе строка живость не доказывает:
+     * процесс мог погибнуть без итога. Живой прогон = строка И занятый замок прогона
+     * ({@see \Okay\Modules\Format\CoreSync\Core\LockHelper::isBusy()}), так проверяют пинок и
+     * консольные команды с 1.10.10.
      */
     public function hasActiveRun(): bool
     {
@@ -141,6 +143,22 @@ class CoreSyncJobsEntity extends Entity
         ]);
 
         return !empty($job);
+    }
+
+    /**
+     * Все строки running/applying. Под замком прогона это сироты процессов, завершившихся без итога
+     * ({@see \Okay\Modules\Format\CoreSync\Core\SyncRunner::run()}).
+     *
+     * @return object[]
+     */
+    public function findActiveRuns(): array
+    {
+        $rows = $this->find([
+            'status' => [Contract::STATUS_RUNNING, Contract::STATUS_APPLYING],
+            'limit'  => 100,
+        ]);
+
+        return is_array($rows) ? array_values($rows) : [];
     }
 
     public function isCancelRequested($jobId): bool

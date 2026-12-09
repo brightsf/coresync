@@ -307,6 +307,74 @@ class Contract
     /** Флаг «пинок пришёл во время прогона» (SAT-RT §0.2): следующий прогон обслужит отложенный пинок. */
     const SETTINGS_PING_PENDING_KEY = 'coresync_ping_pending';
 
+    /**
+     * Нижняя граница memory_limit прогона (1.10.10). Её поднимает сам {@see SyncRunner::run()} при
+     * любом входе (coresync:run, задачи планировщика Okay, inline-прогон по пинку): планировщик и
+     * крон идут обычным php с лимитом хоста (768M на ewo), а прогон с таким лимитом падал на
+     * валидации снимка. Значение можно задать полем настроек модуля; больший лимит не снижается.
+     */
+    const RUN_MEMORY_LIMIT = '1536M';
+    const SETTINGS_RUN_MEMORY_LIMIT_FIELD = 'run_memory_limit';
+
+    /**
+     * Целевой лимит прогона из настроек модуля. Нет поля или пусто = дефолт; неразбираемое значение
+     * (не `<число>[K|M|G]` и не больше нуля) = дефолт, второй элемент true, чтобы вызывающий
+     * записал warning.
+     *
+     * @param mixed $rawSettings значение Settings::get(self::SETTINGS_KEY)
+     * @return array{0:string,1:bool} [лимит, настройка неразбираема]
+     */
+    public static function runMemoryLimit($rawSettings): array
+    {
+        $value = is_array($rawSettings) ? ($rawSettings[self::SETTINGS_RUN_MEMORY_LIMIT_FIELD] ?? null) : null;
+        if ($value === null || (is_string($value) && trim($value) === '')) {
+            return [self::RUN_MEMORY_LIMIT, false];
+        }
+        $value = is_scalar($value) ? trim((string) $value) : '';
+        $bytes = self::memoryLimitBytes($value);
+        if ($bytes === null || $bytes <= 0) {
+            return [self::RUN_MEMORY_LIMIT, true];
+        }
+
+        return [$value, false];
+    }
+
+    /**
+     * Новый memory_limit для прогона или null, если менять не нужно: текущий -1, не ниже цели или
+     * неразбираем (непонятный лимит хоста не трогаем).
+     */
+    public static function raisedMemoryLimit(string $current, string $target): ?string
+    {
+        $currentBytes = self::memoryLimitBytes($current);
+        $targetBytes = self::memoryLimitBytes($target);
+        if ($currentBytes === null || $currentBytes < 0 || $targetBytes === null || $targetBytes <= 0) {
+            return null;
+        }
+
+        return $currentBytes < $targetBytes ? $target : null;
+    }
+
+    /** Байты из записи php.ini (`768M`, `2G`, `1048576K`, `805306368`, `-1`); иначе null. */
+    public static function memoryLimitBytes(string $value): ?int
+    {
+        if (!preg_match('/^(-?\d+)([kmg]?)$/i', trim($value), $m)) {
+            return null;
+        }
+        $bytes = (int) $m[1];
+        switch (strtolower($m[2])) {
+            case 'g':
+                $bytes *= 1024;
+                // no break
+            case 'm':
+                $bytes *= 1024;
+                // no break
+            case 'k':
+                $bytes *= 1024;
+        }
+
+        return $bytes;
+    }
+
     /** Статусы job'а (M2 добавил applying/applied/held; M3 — bound для bind-фазы). */
     const STATUS_CREATED    = 'created';
     const STATUS_RUNNING    = 'running';

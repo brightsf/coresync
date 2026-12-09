@@ -4,7 +4,6 @@ namespace Okay\Modules\Format\CoreSync\Console;
 
 use Okay\Modules\Format\CoreSync\Core\BackgroundRun;
 use Okay\Modules\Format\CoreSync\Core\Contract;
-use Okay\Modules\Format\CoreSync\Core\LockHelper;
 use Okay\Modules\Format\CoreSync\Core\SyncRunner;
 
 /**
@@ -50,11 +49,6 @@ class RunCommand extends CoreSyncCommand
     protected function syncRunner(): SyncRunner
     {
         return $this->serviceLocator->getService(SyncRunner::class);
-    }
-
-    protected function lockHelper(): LockHelper
-    {
-        return $this->serviceLocator->getService(LockHelper::class);
     }
 
     protected function backgroundRun(): BackgroundRun

@@ -68,6 +68,37 @@ final class JobsEntityStub
         }
     }
 
+    /**
+     * Строка, существовавшая до прогона (например, сирота убитого процесса): в addCalls не пишется.
+     *
+     * @param array<string, mixed> $row
+     */
+    public function seedRow(array $row): int
+    {
+        $id = (int) ($row['id'] ?? $this->nextId++);
+        $this->rows[$id] = ['id' => $id] + $row;
+
+        return $id;
+    }
+
+    /** @return list<object> строки running/applying (как CoreSyncJobsEntity::findActiveRuns) */
+    public function findActiveRuns(): array
+    {
+        $active = [];
+        foreach ($this->rows as $row) {
+            if (in_array($row['status'] ?? null, ['running', 'applying'], true)) {
+                $active[] = (object) $row;
+            }
+        }
+
+        return $active;
+    }
+
+    public function hasActiveRun(): bool
+    {
+        return $this->findActiveRuns() !== [];
+    }
+
     public function get($id)
     {
         $id = (int) $id;

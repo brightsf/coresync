@@ -460,4 +460,41 @@ class LockHelperTest extends TestCase
         $this->assertTrue($second->acquire(), 'замок освободился — тот же экземпляр его берёт');
         $this->assertNull($second->lastFailure(), 'успех обнуляет причину прошлого отказа');
     }
+    // ------------------------------------------------------------------
+    // D. Проба занятости (1.10.10): живость прогона = строка running/applying И замок занят
+    // ------------------------------------------------------------------
+
+    /**
+     * D1. Проба не разрушает: свободный замок -> false и остаётся свободным (его берёт следующий
+     * acquire); занятый другим держателем -> true, держатель замок не теряет; после release -> false.
+     * Kill-проба: isBusy() без release() пробы -> второй acquire красный.
+     */
+    public function testIsBusyProbesWithoutTakingTheLock(): void
+    {
+        $root = $this->makeRoot();
+        $probe = $this->helper($root);
+        $holder = $this->helper($root);
+
+        $this->assertFalse($probe->isBusy(), 'свободный замок');
+        $this->assertTrue($holder->acquire(), 'проба отпустила замок, его берёт прогон');
+
+        $this->assertTrue($probe->isBusy(), 'замок держит другой прогон');
+        $this->assertTrue($probe->isBusy(), 'повторная проба тоже видит держателя');
+        $holder->release();
+        $this->assertFalse($probe->isBusy(), 'держатель отпустил');
+        $this->assertTrue($probe->acquire(), 'проба не держит замок после себя, тот же экземпляр его берёт');
+        $probe->release();
+    }
+
+    /** D2. Каталог замка недоступен -> считаем занятым (fail-closed), без исключения наружу. */
+    public function testIsBusyFailsClosedOnUnavailableLockDirectory(): void
+    {
+        $root = $this->makeRoot();
+        mkdir($root . '/files/coresync', 0775, true);
+        file_put_contents($this->locksDir($root), 'файл на месте каталога замка');
+
+        $logger = $this->recordingLogger();
+        $this->assertTrue($this->helper($root, $logger)->isBusy());
+        $this->assertNotEmpty($logger->records, 'недоступность видна в логе');
+    }
 }

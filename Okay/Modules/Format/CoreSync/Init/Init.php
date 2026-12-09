@@ -719,10 +719,14 @@ class Init extends AbstractInit
         $this->addFrontBlock('coresync_category_feature_preview', 'category_feature_preview.tpl');
     }
 
-    /** Задача крона CoreSync с замком планировщика, уникальным для витрины ({@see SyncSchedule}). */
+    /**
+     * Задачи крона CoreSync с замками планировщика, уникальными для витрины ({@see SyncSchedule}):
+     * тянущая раз в 30 минут и минутная задача восстановления прогона для режима core.
+     */
     protected function registerSyncSchedule(string $rootDir): void
     {
         $this->registerSchedule(SyncSchedule::build($rootDir));
+        $this->registerSchedule(SyncSchedule::buildRecovery($rootDir));
     }
 
     /** Fresh-install path для module-owned identity словарей. */

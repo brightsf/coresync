@@ -150,6 +150,12 @@ class SyncRunner
         }
 
         try {
+            // Сироты (1.10.10) — до догона схемы: под замком строка running/applying не может
+            // принадлежать живому прогону, её процесс погиб без итога (SIGKILL, рестарт apache).
+            // Лимит памяти (1.10.10) — тоже до любой работы: run() общий вход coresync:run, задач
+            // планировщика и inline-прогона по пинку, все они идут php с лимитом хоста.
+            $this->raiseMemoryLimit();
+            $this->closeOrphanedRuns();
             // Догон схемы — ПЕРВЫМ шагом тика (под lock, за стоп-краном), ДО применения данных: если
             // прошлый тик свапнул новую версию модуля (файлы), этот свежий процесс сперва догоняет
             // схему таблиц под неё. Провал миграции → не трогаем витрину и не тянем новый код до
@@ -174,20 +180,134 @@ class SyncRunner
     }
 
     /**
-     * Вход задачи крона ({@see SyncSchedule}). В режиме `cron` это ровно run(). В режиме `core`
-     * (обмен запускает пинок ядра) тик сразу возвращает OUTCOME_DISABLED_BY_TRIGGER: ни pull, ни
-     * обновления модуля, ни уборки, замок не трогается. Задача остаётся зарегистрированной, чтобы
-     * обратное переключение на `cron` не требовало переустановки модуля.
+     * Вход тянущей задачи крона ({@see SyncSchedule::build()}). В режиме `cron` это ровно run(). В
+     * режиме `core` (обмен запускает пинок ядра) тик снимки сам не тянет: run() идёт только как
+     * страховка, при отложенном пинке или строке running/applying ({@see recoverCoreRun()}), иначе
+     * OUTCOME_DISABLED_BY_TRIGGER без pull, обновления, уборки и замка. Задача остаётся
+     * зарегистрированной, чтобы обратное переключение на `cron` не требовало переустановки модуля.
      */
     public function runScheduled(): string
     {
         if (Contract::runTrigger($this->settings->get(Contract::SETTINGS_KEY)) === Contract::RUN_TRIGGER_CORE) {
+            return $this->recoverCoreRun();
+        }
+
+        return $this->run();
+    }
+
+    /**
+     * Вход минутной задачи восстановления ({@see SyncSchedule::buildRecovery()}). Только режим `core`:
+     * та же страховка, что у тянущей задачи, но каждую минуту. В режиме `cron` ничего не делает,
+     * снимки тянет задача раз в 30 минут.
+     */
+    public function runRecoveryTick(): string
+    {
+        if (Contract::runTrigger($this->settings->get(Contract::SETTINGS_KEY)) !== Contract::RUN_TRIGGER_CORE) {
+            return self::OUTCOME_DISABLED_BY_TRIGGER;
+        }
+
+        return $this->recoverCoreRun();
+    }
+
+    /**
+     * Страховка режима `core` (1.10.10). Фоновый прогон живёт в cgroup apache и гибнет при его
+     * рестарте, оставляя строку applying; пинок, пришедший в этот момент, остаётся отложенным. Тик
+     * крона поднимает прогон, если стоит отложенный пинок или есть строка running/applying. Живой
+     * прогон держит замок, и run() вернёт OUTCOME_LOCK_BUSY; сироту run() закроет под замком.
+     * Без этих событий тик снимки не тянет.
+     */
+    private function recoverCoreRun(): string
+    {
+        // Флаг ставит другой процесс: кэш настроек перечитывается, как в consumePingPending().
+        $this->settings->initSettings();
+        $pending = !empty($this->settings->get(Contract::SETTINGS_PING_PENDING_KEY));
+        /** @var CoreSyncJobsEntity $jobsEntity */
+        $jobsEntity = $this->entityFactory->get(CoreSyncJobsEntity::class);
+        if (!$pending && !$jobsEntity->hasActiveRun()) {
             $this->info('CoreSync: обмен запускает ядро (run_trigger=core), тик крона пропущен');
 
             return self::OUTCOME_DISABLED_BY_TRIGGER;
         }
 
+        $this->info('CoreSync: run_trigger=core, тик крона запускает прогон: '
+            . ($pending ? 'отложенный пинок' : 'строка незавершённого прогона'));
+
         return $this->run();
+    }
+
+    /**
+     * Поднять memory_limit процесса до лимита прогона ({@see Contract::runMemoryLimit()}), если
+     * текущий ниже. -1 и больший лимит не трогаются. Неразбираемая настройка = дефолт и warning.
+     */
+    private function raiseMemoryLimit(): void
+    {
+        [$target, $invalid] = Contract::runMemoryLimit($this->settings->get(Contract::SETTINGS_KEY));
+        if ($invalid) {
+            $this->warning('CoreSync: настройка ' . Contract::SETTINGS_RUN_MEMORY_LIMIT_FIELD
+                . ' не разобрана, лимит памяти прогона ' . $target . ' по умолчанию');
+        }
+        $current = (string) ini_get('memory_limit');
+        $raised = Contract::raisedMemoryLimit($current, $target);
+        if ($raised === null) {
+            return;
+        }
+        if (ini_set('memory_limit', $raised) === false) {
+            $this->warning('CoreSync: не удалось поднять memory_limit с ' . $current . ' до ' . $raised);
+
+            return;
+        }
+        $this->info('CoreSync: memory_limit прогона поднят с ' . $current . ' до ' . $raised);
+    }
+
+    /**
+     * Закрыть строки running/applying, оставшиеся от процесса, погибшего без итога. Зовётся только
+     * под замком прогона: живой прогон держал бы замок, поэтому каждая такая строка чужая и мёртвая.
+     * Статус failed, понятный текст, отчёт failed по каждой закрытой версии (phase из строки) той же
+     * формой, что прочие failed. Дальше прогон штатный: та же версия продолжается resume
+     * (findResumable включает failed), старая уступает свежему снимку.
+     */
+    private function closeOrphanedRuns(): void
+    {
+        /** @var CoreSyncJobsEntity $jobsEntity */
+        $jobsEntity = $this->entityFactory->get(CoreSyncJobsEntity::class);
+        $orphans = $jobsEntity->findActiveRuns();
+        if ($orphans === []) {
+            return;
+        }
+
+        $now = $this->now();
+        $message = 'прерван: процесс прогона завершился без итога (обнаружено ' . $now . ')';
+        $cfg = $this->readConfig();
+        $reported = [];
+        foreach ($orphans as $orphan) {
+            $version = isset($orphan->snapshot_version) ? (int) $orphan->snapshot_version : 0;
+            $phase = (string) ($orphan->phase ?? '');
+            if ($phase === '') {
+                $phase = ($orphan->status ?? null) === Contract::STATUS_APPLYING
+                    ? Contract::PHASE_APPLY
+                    : Contract::PHASE_DOWNLOAD;
+            }
+            $jobsEntity->update($orphan->id, [
+                'status'        => Contract::STATUS_FAILED,
+                'error_message' => $message,
+                'finished_at'   => $now,
+            ]);
+            $this->warning('CoreSync: прерванный прогон закрыт failed — job #' . $orphan->id
+                . ', версия ' . $version . ', статус был ' . ($orphan->status ?? '?') . ', фаза ' . $phase);
+
+            if ($cfg === null || $version <= 0 || isset($reported[$version])) {
+                continue;
+            }
+            $reported[$version] = true;
+            $this->reportClient->send(
+                $cfg['core_url'],
+                $cfg['channel_code'],
+                $cfg['token'],
+                Contract::REPORT_FAILED,
+                ['phase' => $phase, 'snapshot_version' => $version],
+                $message
+            );
+        }
     }
 
     /**

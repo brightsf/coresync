@@ -1232,6 +1232,16 @@ class CoreSyncAdminTest extends TestCase
         $this->assertSame('cron', $saved['run_trigger'] ?? null, 'неизвестное значение сохраняется как cron');
     }
 
+    /** 1.10.10: поле лимита памяти прогона форма не редактирует, сохранение его не стирает. */
+    public function testSavingTheFormKeepsTheRunMemoryLimitField(): void
+    {
+        [$saved] = $this->saveWith(['run_memory_limit' => '2048M'], [], $this->backgroundRun());
+        $this->assertSame('2048M', $saved['run_memory_limit'] ?? null);
+
+        [$saved] = $this->saveWith([], [], $this->backgroundRun());
+        $this->assertArrayNotHasKey('run_memory_limit', (array) $saved, 'поля не было: не появляется');
+    }
+
     public function testUnsafePhpCliPathIsRejectedWithoutSaving(): void
     {
         [, $calls] = $this->saveWith([], ['php_cli_path' => "php\n-r"], $this->backgroundRun());

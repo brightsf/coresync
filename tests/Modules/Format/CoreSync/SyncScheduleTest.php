@@ -142,6 +142,37 @@ class SyncScheduleTest extends TestCase
         $this->assertSame(SyncRunner::OUTCOME_DISABLED_BY_TRIGGER, $command($runner));
     }
 
+    /**
+     * 1.10.10: минутная задача восстановления (режим core): своё имя и расписание, свой замок
+     * планировщика (не делит его с тянущей задачей той же витрины), per-instance ключ, вход
+     * runRecoveryTick(). Тянущая задача остаётся раз в 30 минут.
+     */
+    public function testRecoveryTaskRunsEveryMinuteUnderItsOwnSchedulerLock(): void
+    {
+        $factory = $this->factory();
+        $root = $this->makeDir('root');
+
+        $pull = SyncSchedule::build($root)->buildTask($factory);
+        $recovery = SyncSchedule::buildRecovery($root)->buildTask($factory);
+        SyncSchedule::buildRecovery($this->makeDir('other'))->buildTask($factory);
+
+        $this->assertSame('*/30 * * * *', $pull->getSchedule()->getExpression());
+        $this->assertSame(SyncSchedule::RECOVERY_NAME, $recovery->getName());
+        $this->assertNotSame(SyncSchedule::NAME, SyncSchedule::RECOVERY_NAME);
+        $this->assertSame('* * * * *', $recovery->getSchedule()->getExpression());
+        $this->assertCount(3, array_unique($factory->resources), 'тянущая, восстановление и чужая витрина: три замка');
+
+        $this->hold($factory->locks[0]);
+        $recoveryAgain = SyncSchedule::buildRecovery($root)->buildTask($factory);
+        $this->assertTrue($recoveryAgain->isDue(), 'идущая тянущая задача не глушит минутную');
+
+        $runner = $this->createMock(SyncRunner::class);
+        $runner->expects($this->never())->method('run');
+        $runner->expects($this->never())->method('runScheduled');
+        $runner->expects($this->once())->method('runRecoveryTick')->willReturn(SyncRunner::OUTCOME_DISABLED_BY_TRIGGER);
+        $this->assertSame(SyncRunner::OUTCOME_DISABLED_BY_TRIGGER, ($recovery->getCommand())($runner));
+    }
+
     public function testOverlapStaysForbidden(): void
     {
         $schedule = SyncSchedule::build($this->makeDir('root'));
@@ -185,7 +216,13 @@ class SyncScheduleTest extends TestCase
         $init->registerSyncScheduleForTest($root . '/');
 
         $tasks = $scheduler->getTasks();
-        $this->assertCount(1, $tasks);
+        $this->assertCount(2, $tasks, 'тянущая задача и минутная задача восстановления');
+        $this->assertSame([SyncSchedule::NAME, SyncSchedule::RECOVERY_NAME], array_values(array_map(
+            static function (Task $task): string {
+                return $task->getName();
+            },
+            $tasks
+        )));
         /** @var Task $task */
         $task = reset($tasks);
         $this->assertSame(SyncSchedule::NAME, $task->getName());

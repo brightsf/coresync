@@ -200,6 +200,213 @@ class SyncRunnerTest extends TestCase
         return $applier;
     }
 
+    /**
+     * 1.10.10, инцидент ewo 09.12 (job 180): SIGKILL посреди применения оставил строку applying.
+     * Под замком такая строка чужая и мёртвая: run() закрывает её failed с понятным текстом до
+     * догона схемы, шлёт по её версии отчёт failed (phase из строки) и дальше идёт штатно.
+     * Kill-проба: убрать закрытие сирот из run() -> красный.
+     */
+    public function testOrphanedRowsAreClosedFailedAndReportedUnderTheLock(): void
+    {
+        $this->jobsStub->lastAppliedVersion = 209;
+        $applying = $this->jobsStub->seedRow([
+            'id' => 180, 'status' => Contract::STATUS_APPLYING, 'phase' => Contract::PHASE_APPLY, 'snapshot_version' => 209,
+        ]);
+        $running = $this->jobsStub->seedRow([
+            'id' => 181, 'status' => Contract::STATUS_RUNNING, 'phase' => Contract::PHASE_DOWNLOAD, 'snapshot_version' => 210,
+        ]);
+        $this->jobsStub->seedRow(['id' => 170, 'status' => Contract::STATUS_APPLIED, 'snapshot_version' => 208]);
+
+        $order = [];
+        $schema = $this->createMock(SchemaUpgrader::class);
+        $schema->method('upgrade')->willReturnCallback(function () use (&$order): bool {
+            $order[] = 'schema:' . count($this->jobsStub->findActiveRuns());
+
+            return true;
+        });
+        $http = $this->createMock(SnapshotHttpClient::class);
+        $http->method('fetchManifest')->willReturn($this->manifestJson(209));
+        $reports = [];
+        $reportClient = $this->createMock(ReportClient::class);
+        $reportClient->method('send')->willReturnCallback(static function (...$args) use (&$reports): void {
+            $reports[] = $args;
+        });
+        $warnings = [];
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->method('warning')->willReturnCallback(static function ($message) use (&$warnings): void {
+            $warnings[] = (string) $message;
+        });
+
+        $runner = $this->makeRunner($this->settingsMock(), $http, $this->createMock(SnapshotDownloader::class),
+            $reportClient, $this->lockMock(true), null, $logger, null, $schema);
+        $this->assertSame(SyncRunner::OUTCOME_STARTED, $runner->run());
+
+        $this->assertSame(['schema:0'], $order, 'сироты закрыты до догона схемы');
+        foreach ([$applying, $running] as $id) {
+            $row = $this->jobsStub->get($id);
+            $this->assertSame(Contract::STATUS_FAILED, $row->status);
+            $this->assertStringStartsWith('прерван: процесс прогона завершился без итога (обнаружено ', $row->error_message);
+            $this->assertNotEmpty($row->finished_at);
+        }
+        $this->assertSame(Contract::STATUS_APPLIED, $this->jobsStub->get(170)->status, 'завершённые строки не трогаются');
+        $this->assertSame([
+            ['https://core.example', '42', 'secret-token', Contract::REPORT_FAILED,
+                ['phase' => Contract::PHASE_APPLY, 'snapshot_version' => 209], $this->jobsStub->get(180)->error_message],
+            ['https://core.example', '42', 'secret-token', Contract::REPORT_FAILED,
+                ['phase' => Contract::PHASE_DOWNLOAD, 'snapshot_version' => 210], $this->jobsStub->get(181)->error_message],
+        ], $reports, 'отчёт failed по каждой закрытой версии, phase из строки; прочих отчётов нет (версия 209 уже применена)');
+        $this->assertCount(2, array_filter($warnings, static function (string $m): bool {
+            return strpos($m, 'прерванный прогон') !== false;
+        }), 'warning с id и версией по каждой сироте');
+        $this->assertStringContainsString('job #180', implode("\n", $warnings));
+        $this->assertStringContainsString('версия 209', implode("\n", $warnings));
+    }
+
+    /** После закрытия сироты та же версия продолжается resume (findResumable включает failed). */
+    public function testClosedOrphanOfTheSameVersionIsResumed(): void
+    {
+        $this->jobsStub->lastAppliedVersion = 208;
+        $id = $this->jobsStub->seedRow([
+            'id' => 180, 'status' => Contract::STATUS_APPLYING, 'phase' => Contract::PHASE_APPLY, 'snapshot_version' => 209,
+        ]);
+        $this->jobsStub->resumable = $this->jobsStub->get($id);
+        $http = $this->createMock(SnapshotHttpClient::class);
+        $http->method('fetchManifest')->willReturn($this->manifestJson(209));
+        $downloader = $this->createMock(SnapshotDownloader::class);
+        $downloader->method('download')->willReturn(Contract::STATUS_DOWNLOADED);
+
+        $runner = $this->makeRunner($this->settingsMock(), $http, $downloader, $this->createMock(ReportClient::class),
+            $this->lockMock(true), $this->applierMock(Contract::STATUS_APPLIED));
+        $runner->run();
+
+        $statuses = [];
+        foreach ($this->jobsStub->updateCalls as [$ids, $fields]) {
+            if ((int) $ids === $id && isset($fields['status'])) {
+                $statuses[] = $fields['status'];
+            }
+        }
+        $this->assertSame([Contract::STATUS_FAILED, Contract::STATUS_RUNNING, Contract::STATUS_APPLYING, Contract::STATUS_APPLIED], $statuses);
+        $this->assertSame([], $this->jobsStub->addCalls, 'новый job не заводится');
+    }
+
+    /** Без сирот живой путь не меняется: ни лишних обновлений, ни отчётов, ни warning. */
+    public function testNoOrphansMeansNoExtraUpdatesOrReports(): void
+    {
+        $this->jobsStub->lastAppliedVersion = 5;
+        $http = $this->createMock(SnapshotHttpClient::class);
+        $http->method('fetchManifest')->willReturn($this->manifestJson(5));
+        $reportClient = $this->createMock(ReportClient::class);
+        $reportClient->expects($this->never())->method('send');
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->never())->method('warning');
+
+        $runner = $this->makeRunner($this->settingsMock(), $http, $this->createMock(SnapshotDownloader::class),
+            $reportClient, $this->lockMock(true), null, $logger);
+        $runner->run();
+
+        $this->assertSame([], $this->jobsStub->updateCalls);
+    }
+
+    /** Замок не взят: строки running/applying принадлежат живому держателю и не трогаются. */
+    public function testRowsAreNotClosedWithoutTheLock(): void
+    {
+        $id = $this->jobsStub->seedRow(['status' => Contract::STATUS_APPLYING, 'phase' => Contract::PHASE_APPLY, 'snapshot_version' => 9]);
+
+        $runner = $this->makeRunner($this->settingsMock(), $this->createMock(SnapshotHttpClient::class),
+            $this->createMock(SnapshotDownloader::class), $this->createMock(ReportClient::class),
+            $this->lockMock(false, LockHelper::FAILURE_BUSY));
+        $runner->run();
+
+        $this->assertSame(Contract::STATUS_APPLYING, $this->jobsStub->get($id)->status);
+    }
+
+    /**
+     * 1.10.10, память: run() сам поднимает memory_limit до лимита прогона при любом входе
+     * (планировщик Okay и крон идут обычным php с 768M). -1 и больший лимит не трогаются, настройка
+     * модуля задаёт цель, неразбираемая настройка = дефолт и warning.
+     * Kill-проба: убрать raiseMemoryLimit() из run() -> красный.
+     *
+     * @dataProvider memoryLimitCases
+     */
+    public function testRunRaisesMemoryLimitBeforeAnyWork(string $initial, array $override, string $expected, bool $warns): void
+    {
+        $previous = (string) ini_get('memory_limit');
+        try {
+            ini_set('memory_limit', $initial);
+            $this->jobsStub->lastAppliedVersion = 5;
+            $seen = null;
+            $http = $this->createMock(SnapshotHttpClient::class);
+            $http->method('fetchManifest')->willReturnCallback(function () use (&$seen): string {
+                $seen = (string) ini_get('memory_limit');
+
+                return $this->manifestJson(5);
+            });
+            $warnings = [];
+            $logger = $this->createMock(LoggerInterface::class);
+            $logger->method('warning')->willReturnCallback(static function ($message) use (&$warnings): void {
+                $warnings[] = (string) $message;
+            });
+
+            $runner = $this->makeRunner($this->settingsMock(true, $override), $http,
+                $this->createMock(SnapshotDownloader::class), $this->createMock(ReportClient::class),
+                $this->lockMock(true), null, $logger);
+            $runner->run();
+
+            $this->assertSame($expected, $seen);
+            $this->assertSame($warns, strpos(implode("\n", $warnings), 'run_memory_limit') !== false);
+        } finally {
+            ini_set('memory_limit', $previous);
+        }
+    }
+
+    /** @return array<string, array{0:string,1:array<string,mixed>,2:string,3:bool}> */
+    public function memoryLimitCases(): array
+    {
+        return [
+            '768M поднимается до дефолта'   => ['768M', [], '1536M', false],
+            '-1 не трогается'               => ['-1', [], '-1', false],
+            '2G не опускается'              => ['2G', [], '2G', false],
+            'настройка 2048M'               => ['768M', ['run_memory_limit' => '2048M'], '2048M', false],
+            'неразбираемая настройка'       => ['768M', ['run_memory_limit' => 'много'], '1536M', true],
+            'пустая настройка = дефолт'     => ['768M', ['run_memory_limit' => ''], '1536M', false],
+        ];
+    }
+
+    /** Замок не взят: лимит не трогается (прогона нет). */
+    public function testMemoryLimitIsNotTouchedWithoutTheLock(): void
+    {
+        $previous = (string) ini_get('memory_limit');
+        try {
+            ini_set('memory_limit', '768M');
+            $runner = $this->makeRunner($this->settingsMock(), $this->createMock(SnapshotHttpClient::class),
+                $this->createMock(SnapshotDownloader::class), $this->createMock(ReportClient::class),
+                $this->lockMock(false, LockHelper::FAILURE_BUSY));
+            $runner->run();
+            $this->assertSame('768M', (string) ini_get('memory_limit'));
+        } finally {
+            ini_set('memory_limit', $previous);
+        }
+    }
+
+    public function testMemoryLimitArithmetic(): void
+    {
+        $this->assertSame('1536M', Contract::RUN_MEMORY_LIMIT);
+        $this->assertSame('1536M', Contract::raisedMemoryLimit('768M', '1536M'));
+        $this->assertSame('1536M', Contract::raisedMemoryLimit('128m', '1536M'));
+        $this->assertSame('1536M', Contract::raisedMemoryLimit((string) (768 * 1024 * 1024), '1536M'));
+        $this->assertNull(Contract::raisedMemoryLimit('1536M', '1536M'));
+        $this->assertNull(Contract::raisedMemoryLimit('1572864K', '1536M'));
+        $this->assertNull(Contract::raisedMemoryLimit('2G', '1536M'));
+        $this->assertNull(Contract::raisedMemoryLimit('-1', '1536M'));
+        $this->assertNull(Contract::raisedMemoryLimit('', '1536M'));
+        $this->assertSame(['1536M', false], Contract::runMemoryLimit(null));
+        $this->assertSame(['1536M', false], Contract::runMemoryLimit([]));
+        $this->assertSame(['3G', false], Contract::runMemoryLimit(['run_memory_limit' => ' 3G ']));
+        $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => '-1']));
+        $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => '0']));
+        $this->assertSame(['1536M', true], Contract::runMemoryLimit(['run_memory_limit' => ['2G']]));
+    }
+
     public function testSecondRunUnderLiveLockIsSkipped(): void
     {
         $http = $this->createMock(SnapshotHttpClient::class);

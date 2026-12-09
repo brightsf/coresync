@@ -568,7 +568,7 @@ class CoreSyncAdmin extends IndexAdmin
             Contract::SETTINGS_DOCUMENTS_MAX_BYTES_FIELD => $this->documentsMaxBytes($post, $current),
             Contract::SETTINGS_RUN_TRIGGER_FIELD => $runTrigger,
             Contract::SETTINGS_PHP_CLI_FIELD => $phpCliPath,
-        ]);
+        ] + $this->preservedRunMemoryLimit($current));
 
         return null;
     }
@@ -579,6 +579,20 @@ class CoreSyncAdmin extends IndexAdmin
      * @param array<string, mixed> $post
      * @param array<string, mixed> $current
      */
+    /**
+     * Поле лимита памяти прогона в форме не редактируется (задаётся в настройках модуля напрямую),
+     * поэтому сохранение формы переносит его как есть, а не стирает.
+     *
+     * @param array<string, mixed> $current
+     * @return array<string, mixed>
+     */
+    private function preservedRunMemoryLimit(array $current): array
+    {
+        return array_key_exists(Contract::SETTINGS_RUN_MEMORY_LIMIT_FIELD, $current)
+            ? [Contract::SETTINGS_RUN_MEMORY_LIMIT_FIELD => $current[Contract::SETTINGS_RUN_MEMORY_LIMIT_FIELD]]
+            : [];
+    }
+
     private function documentsMaxBytes(array $post, array $current): int
     {
         $raw = trim((string) ($post['documents_max_mib'] ?? ''));
