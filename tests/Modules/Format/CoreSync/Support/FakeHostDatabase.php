@@ -17,7 +17,11 @@ final class FakeHostDatabase extends Database
 
     public function __construct()
     {
-        // no connection, no parent constructor
+        // No connection, no parent constructor. Okay 4.5.x scans design/<theme>/html while it creates
+        // Design, so the host's first theme is the default `theme` setting (later rules take precedence).
+        $themes = glob(HostContainer::hostRoot() . '/design/*/html', GLOB_ONLYDIR) ?: [];
+        $theme = $themes === [] ? '' : basename(dirname($themes[0]));
+        $this->rowsWhen('/`__settings`/', [(object) ['param' => 'theme', 'value' => $theme]]);
     }
 
     public function __destruct()
@@ -27,7 +31,8 @@ final class FakeHostDatabase extends Database
     /** @param callable|array $rows rows (objects) or fn(string $statement): array */
     public function rowsWhen(string $pattern, $rows): void
     {
-        $this->rules[$pattern] = $rows;
+        // Later rules take precedence over earlier ones.
+        $this->rules = [$pattern => $rows] + $this->rules;
     }
 
     public function query(QueryInterface $query, $debug = false)

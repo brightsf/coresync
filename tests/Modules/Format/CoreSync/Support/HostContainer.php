@@ -13,7 +13,7 @@ use Monolog\Logger;
 /**
  * The real service container of the Okay host (core services.php + parameters.php + the module's
  * Init/services.php), assembled without a database server: only the leaf infrastructure is replaced
- * (logger, Config file, Database). The service graph, EntityFactory and Okay entities are the host's.
+ * (logger, Config file, Database, Design). The service graph, EntityFactory and Okay entities are the host's.
  * Mocking entities here is exactly what hid the 1.11.0 defect on Okay 4.2.1.
  */
 final class HostContainer
@@ -23,6 +23,8 @@ final class HostContainer
 
     private static $saved = [];
     private static $iniFile;
+    private static $server;
+    private static $sessionWasSet;
 
     public static function hostRoot(): string
     {
@@ -53,10 +55,20 @@ final class HostContainer
     public static function install(): OkayContainer
     {
         $root = self::hostRoot();
-        require_once $root . '/Okay/Core/config/constants.php';
+        // Other tests of the process may have defined the host constants already.
+        if (!defined('RESPONSE_HTML')) {
+            require_once $root . '/Okay/Core/config/constants.php';
+        }
         require_once $root . '/Okay/Core/config/functions.php';
         $services = include $root . '/Okay/Core/config/services.php';
         $parameters = include $root . '/Okay/Core/config/parameters.php';
+
+        // Okay 4.5.x services read the request host while they are created.
+        self::$server = $_SERVER;
+        self::$sessionWasSet = isset($_SESSION);
+        // request_timeout in the future: Okay 4.5.x would otherwise call its marketplace over HTTP.
+        $_SESSION = ($_SESSION ?? []) + ['request_timeout_try_cnt' => 99, 'request_timeout' => PHP_INT_MAX];
+        $_SERVER += ['HTTP_HOST' => 'localhost', 'SERVER_NAME' => 'localhost', 'REQUEST_URI' => '/', 'REQUEST_SCHEME' => 'http'];
 
         self::$iniFile = tempnam(sys_get_temp_dir(), 'coresync-host-config');
         file_put_contents(self::$iniFile, "db_driver = mysql\ndb_prefix = ok_\n");
@@ -66,6 +78,7 @@ final class HostContainer
         ];
         $services[LoggerInterface::class] = ['class' => Logger::class, 'arguments' => ['coresync-host-test', [new NullHandler()]]];
         $services[Database::class] = ['class' => FakeHostDatabase::class, 'arguments' => []];
+        $services[\Okay\Core\Design::class] = ['class' => FakeHostDesign::class, 'arguments' => []];
         // ExtendedPdo is lazy: this dsn is never connected, FakeHostDatabase answers instead.
         $parameters['db'] = ['driver' => 'mysql', 'dsn' => 'sqlite::memory:', 'user' => '', 'password' => '', 'prefix' => 'ok_'];
 
@@ -103,6 +116,13 @@ final class HostContainer
             self::setStatic(ServiceLocator::class, 'instance', self::$saved['locator']);
             self::setStatic(\Okay\Core\EntityFactory::class, 'objects', self::$saved['entities']);
             self::$saved = [];
+        }
+        if (self::$server !== null) {
+            $_SERVER = self::$server;
+            if (!self::$sessionWasSet) {
+                unset($_SESSION);
+            }
+            self::$server = null;
         }
         if (self::$iniFile !== null) {
             @unlink(self::$iniFile);

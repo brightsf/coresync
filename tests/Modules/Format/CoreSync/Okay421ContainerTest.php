@@ -66,6 +66,7 @@ final class Okay421ContainerTest extends TestCase
         self::assertInstanceOf(FakeHostDatabase::class, $db);
 
         $db->rowsWhen('/`__settings`/', [
+            (object) ['param' => 'theme', 'value' => 'artaz'],
             (object) ['param' => 'format_coresync_category_feature_settings_enabled', 'value' => '1'],
             (object) ['param' => 'format_coresync_category_feature_settings_ready', 'value' => '1'],
         ]);
@@ -73,14 +74,15 @@ final class Okay421ContainerTest extends TestCase
         $db->rowsWhen('/category_feature_settings/i', [
             (object) ['snapshot_version' => 1, 'projection' => json_encode($projection)],
         ]);
-        $db->rowsWhen('/FROM\s+`__features_values`/', [
-            (object) ['id' => 100, 'feature_id' => 10, 'value' => 'Red'],
-        ]);
+        // The most specific statement last: later rules take precedence.
         $db->rowsWhen('/`__features`/', [
             (object) ['id' => 10, 'name' => 'Color', 'visible' => 1, 'position' => 1, 'url' => 'color'],
         ]);
         $db->rowsWhen('/`__products_features_values`/', [
             (object) ['product_id' => 1, 'value_id' => 100],
+        ]);
+        $db->rowsWhen('/FROM\s+`__features_values`/', [
+            (object) ['id' => 100, 'feature_id' => 10, 'value' => 'Red'],
         ]);
 
         $this->setRoute('category');

@@ -45,14 +45,20 @@ final class ModuleServicesHostContainerTest extends TestCase
     {
         $this->requireHost();
         $container = HostContainer::install();
-        $moduleServices = HostContainer::bindModuleServices($container);
+        $ids = array_keys(HostContainer::bindModuleServices($container));
+        HostContainer::restore();
 
         $failed = [];
-        foreach (array_keys($moduleServices) as $id) {
+        foreach ($ids as $id) {
+            // A fresh container per service: a failed creation leaves a lock that would blame its dependants.
             try {
-                self::assertIsObject($container->get($id));
+                $fresh = HostContainer::install();
+                HostContainer::bindModuleServices($fresh);
+                self::assertIsObject($fresh->get($id));
             } catch (\Throwable $e) {
                 $failed[] = $id . ': ' . get_class($e) . ': ' . $e->getMessage();
+            } finally {
+                HostContainer::restore();
             }
         }
 
