@@ -96,8 +96,8 @@ in_web() { docker exec -u 1000 "$name-web" "$@"; }
 for f in install-module.php add-manager.php; do
   docker exec -i "$name-web" sh -c "cat > /tmp/$f" < "$pages/$f"
 done
-# The host's patched ProductAdmin takes UniImport's helper as a parameter, so that module is installed too.
-in_web php /tmp/install-module.php Format/UniImport Format/CoreSync >"$work/install.log" 2>&1 \
+# The host's patched ProductAdmin needs UniImport (it needs OkayCMS/Feeds); both modules are installed first.
+in_web php /tmp/install-module.php OkayCMS/Feeds Format/UniImport Format/CoreSync >"$work/install.log" 2>&1 \
   || { cat "$work/install.log" >&2; die "module install failed"; }
 in_web php /tmp/add-manager.php "$admin_password" >"$work/manager.log" 2>&1 || { cat "$work/manager.log" >&2; die "manager failed"; }
 mysql_exec < "$pages/seed-after-install.sql" | grep -i error && die "post-install seed failed"
