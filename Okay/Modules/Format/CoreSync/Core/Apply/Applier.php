@@ -5978,9 +5978,6 @@ class Applier
             $groupKey = $localId . "\0" . $productExternal;
             $byProduct[$groupKey][] = $imgRow;
             $externalOf[$groupKey] = $productExternal;
-            if ($this->isImageRetryExhausted($imgRow)) {
-                $groupMinExhausted[$groupKey] = min($groupMinExhausted[$groupKey] ?? PHP_INT_MAX, (int) $imgRow->attempts);
-            }
         }
 
         foreach ($byProduct as $groupKey => $rows) {
