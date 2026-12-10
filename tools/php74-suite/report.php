@@ -24,6 +24,7 @@ $xpath = new DOMXPath($document);
 $classes = [];
 $tests = 0;
 $unexpectedSkippedTests = 0;
+$hostSkips = 0;
 
 foreach ($xpath->query('//testcase') as $testcase) {
     $class = $testcase->attributes->getNamedItem('class');
@@ -31,8 +32,16 @@ foreach ($xpath->query('//testcase') as $testcase) {
         $classes[$class->nodeValue] = true;
     }
     $tests++;
-    if ($xpath->query('./skipped', $testcase)->length > 0) {
-        $unexpectedSkippedTests++;
+    $skipped = $xpath->query('./skipped', $testcase);
+    if ($skipped->length > 0) {
+        // A test that needs a different Okay host than the one under test (for example the 4.2.1
+        // container test on a 4.5.2 host) skips itself with this documented prefix; it is counted
+        // and printed as host_skips, anything else is an unexpected skip.
+        if (strpos(trim($skipped->item(0)->textContent), 'CORESYNC-HOST-SKIP:') === 0) {
+            $hostSkips++;
+        } else {
+            $unexpectedSkippedTests++;
+        }
     }
 }
 
@@ -51,9 +60,10 @@ if ($unexpectedSkippedTests !== 0) {
 }
 
 printf(
-    "CORESYNC-SUITE runtime=%s classes_executed=%d classes_skipped=%d tests=%d unexpected_skips=0\n",
+    "CORESYNC-SUITE runtime=%s classes_executed=%d classes_skipped=%d tests=%d unexpected_skips=0 host_skips=%d\n",
     PHP_VERSION,
     $executedClasses,
     $skipCount,
-    $tests
+    $tests,
+    $hostSkips
 );

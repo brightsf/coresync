@@ -1,0 +1,82 @@
+<?php
+
+namespace Tests\Modules\Format\CoreSync\Support;
+
+use Okay\Core\Database;
+use Aura\SqlQuery\QueryInterface;
+
+/**
+ * Database stand-in for the real host container: no connection, answers by the statement text.
+ * Every query is recorded, rows are canned per case with rowsWhen(). Anything unmatched is empty.
+ */
+final class FakeHostDatabase extends Database
+{
+    public $statements = [];
+    private $rules = [];
+    private $rows = [];
+
+    public function __construct()
+    {
+        // no connection, no parent constructor
+    }
+
+    public function __destruct()
+    {
+    }
+
+    /** @param callable|array $rows rows (objects) or fn(string $statement): array */
+    public function rowsWhen(string $pattern, $rows): void
+    {
+        $this->rules[$pattern] = $rows;
+    }
+
+    public function query(QueryInterface $query, $debug = false)
+    {
+        $statement = (string) $query->getStatement();
+        $this->statements[] = $statement;
+        $this->rows = [];
+        foreach ($this->rules as $pattern => $rows) {
+            if (preg_match($pattern, $statement)) {
+                $this->rows = is_callable($rows) ? $rows($statement) : $rows;
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    public function results($field = null, $mapped = null)
+    {
+        $out = [];
+        foreach ($this->rows as $row) {
+            $value = $field !== null && $field !== '' ? $row->$field : $row;
+            if ($mapped !== null && $mapped !== '') {
+                $out[$row->$mapped] = $value;
+            } else {
+                $out[] = $value;
+            }
+        }
+
+        return $out;
+    }
+
+    public function result($field = null)
+    {
+        $row = $this->rows[0] ?? null;
+        if ($row !== null && $field) {
+            return $row->$field ?? null;
+        }
+
+        return $row;
+    }
+
+    public function escape($str)
+    {
+        return "'" . addslashes((string) $str) . "'";
+    }
+
+    public function insertId()
+    {
+        return 0;
+    }
+}

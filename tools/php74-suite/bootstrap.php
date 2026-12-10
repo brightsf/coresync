@@ -25,6 +25,12 @@ $loader = new ClassLoader($vendorDir);
 foreach (require $composerDir . '/autoload_psr4.php' as $prefix => $paths) {
     $loader->setPsr4($prefix, $paths);
 }
+// PSR-0 prefixes (for example snowplow/referer-parser) are resolved by the real host container.
+if (is_file($composerDir . '/autoload_namespaces.php')) {
+    foreach (require $composerDir . '/autoload_namespaces.php' as $prefix => $paths) {
+        $loader->set($prefix, $paths);
+    }
+}
 $loader->addClassMap(require $composerDir . '/autoload_classmap.php');
 
 // The canonical module and its tests must win over the older copies in the
