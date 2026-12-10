@@ -169,6 +169,71 @@ class CurlImageDownloaderTest extends TestCase
     }
 
     /**
+     * 1.11.2: постоянный отказ HTTP 4xx (кроме 408 и 429) не повторяется внутри прогона: тот же URL
+     * даст тот же ответ. Код ошибки остаётся http_status.
+     *
+     * @dataProvider permanentHttpStatuses
+     */
+    public function testPermanentHttpClientErrorIsNotRetried(int $status): void
+    {
+        $downloader = $this->downloader();
+        for ($i = 0; $i < Contract::IMAGE_DOWNLOAD_RETRIES; $i++) {
+            $downloader->responses[] = $this->response($status, 'text/html', 0, '');
+        }
+
+        $this->assertNull($downloader->download('https://cdn.example/gone.jpg'));
+        $this->assertSame('http_status', $downloader->lastErrorCode());
+        $this->assertCount(1, $downloader->transportCalls, 'HTTP ' . $status . ' is permanent: one request');
+    }
+
+    /** @return array<string, array{0:int}> */
+    public function permanentHttpStatuses(): array
+    {
+        return ['400' => [400], '401' => [401], '403' => [403], '404' => [404], '410' => [410], '451' => [451]];
+    }
+
+    /**
+     * Временные отказы идут по прежнему бюджету повторов: 408, 429, любой 5xx, 3xx без следования.
+     *
+     * @dataProvider transientHttpStatuses
+     */
+    public function testTransientHttpStatusIsStillRetried(int $status): void
+    {
+        $downloader = $this->downloader();
+        for ($i = 0; $i < Contract::IMAGE_DOWNLOAD_RETRIES; $i++) {
+            $downloader->responses[] = $this->response($status, 'text/html', 0, '');
+        }
+
+        $this->assertNull($downloader->download('https://cdn.example/flaky.jpg'));
+        $this->assertSame('http_status', $downloader->lastErrorCode());
+        $this->assertCount(Contract::IMAGE_DOWNLOAD_RETRIES, $downloader->transportCalls);
+    }
+
+    /** @return array<string, array{0:int}> */
+    public function transientHttpStatuses(): array
+    {
+        return ['408' => [408], '429' => [429], '500' => [500], '502' => [502], '503' => [503], '504' => [504], '599' => [599]];
+    }
+
+    /** A 5xx that clears up on the next attempt still succeeds (retry path kept). */
+    public function testServerErrorThenSuccessStillSucceeds(): void
+    {
+        $png = $this->png();
+        $downloader = $this->downloader();
+        $downloader->responses[] = $this->response(503, 'text/html', 0, '');
+        $downloader->responses[] = $this->response(200, 'image/png', strlen($png), $png);
+
+        $this->assertIsString($downloader->download('https://cdn.example/recovering.png'));
+        $this->assertCount(2, $downloader->transportCalls);
+    }
+
+    /** 1.11.2: общий таймаут запроса 60 с (был 1000 с): медленный хост не держит обмен по 10 с на картинку. */
+    public function testRequestTimeoutIsSixtySeconds(): void
+    {
+        $this->assertSame(60, CurlImageDownloader::REQUEST_TIMEOUT_SECONDS);
+    }
+
+    /**
      * Acceptance §4 (content side): content-invalid responses on every attempt do not exhaust the
      * network-failure retry budget — the very first attempt is terminal.
      */

@@ -206,6 +206,35 @@ class CategoryV2ApplyTest extends TestCase
         $this->assertCount(2, $env->categoryDownloader->requested);
     }
 
+    /** 1.11.2: полный проход соблюдает кап и для категорий (там просто кап, без бюджета), пропуск виден в отчёте. */
+    public function testFullApplySkipsExhaustedCategoryImage(): void
+    {
+        $env = $this->env('grundfos');
+        $row = $this->row();
+        $row['data']['image'] = [
+            'url' => 'https://cdn.example/category.jpg',
+            'sha256' => str_repeat('b', 64),
+            'mime' => 'image/jpeg',
+            'bytes' => 123,
+        ];
+        $env->categoryDownloader->fail = true;
+        $this->gz([$row]);
+        $this->applySnapshot($env);
+        $id = (int) array_keys($env->categoryImages->rows)[0];
+        $env->categoryImages->rows[$id]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
+        $before = $env->categoryImages->rows[$id];
+        $requestsBefore = count($env->categoryDownloader->requested);
+
+        $env->categoryDownloader->fail = false;
+        [, $stats] = $this->applySnapshot($env);
+
+        $this->assertCount($requestsBefore, $env->categoryDownloader->requested, 'исчерпанная категорийная строка не качается');
+        $this->assertSame($before, $env->categoryImages->rows[$id]);
+        $this->assertSame(0, $stats->categoryImagesFailed);
+        $this->assertSame(1, $stats->categoryImagesExhaustedSkipped);
+        $this->assertSame(1, $stats->toArray()['category_images_exhausted_skipped']);
+    }
+
     public function testPendingOnlyEntrypointCatchesUpCategoryWithoutRedownloadingDoneProduct(): void
     {
         $env = $this->env('grundfos');

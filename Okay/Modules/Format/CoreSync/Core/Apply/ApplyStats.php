@@ -47,10 +47,18 @@ class ApplyStats
     public $imagesAdoptionMissed = 0;
     /** @var int картинки, реально скачанные загрузчиком в фазе картинок */
     public $imagesDownloaded = 0;
+    /**
+     * @var int исчерпанные failed-строки товарных картинок (attempts >= капа), которые фаза не стала
+     *      качать (тик: все; полный проход: сверх бюджета). imagesFailed считает только реальные неудачи
+     *      попыток этого прогона и без этого счётчика скрыл бы хвост мёртвых ссылок.
+     */
+    public $imagesExhaustedSkipped = 0;
     /** @var int v2 category images attempted from their independent durable queue */
     public $categoryImagesPending = 0;
     /** @var int v2 category images left failed for a later retry */
     public $categoryImagesFailed = 0;
+    /** @var int исчерпанные failed-строки категорийных картинок, пропущенные фазой без попытки */
+    public $categoryImagesExhaustedSkipped = 0;
     /** @var int записи карты, отсутствующие в снапшоте (для held-отчёта) */
     public $absentCount = 0;
 
@@ -117,7 +125,7 @@ class ApplyStats
     public $conflictSamples = [];
 
     /**
-     * Полный/price_stock payload apply-report (аддитивные ключи — контракт «обнови модуль» не ломается).
+     * Полный/price_stock payload apply-report (аддитивные ключи — контракт «обнови модуль» не ломается; счётчики пропущенных исчерпанных картинок появляются только при значении > 0, чтобы байты отчёта без них не менялись).
      *
      * @return array<string, mixed>
      */
@@ -153,7 +161,10 @@ class ApplyStats
             'document_files_deferred'   => $this->documentFilesDeferred,
             'document_files_removed'    => $this->documentFilesRemoved,
             'documents_pending'         => $this->documentsPending,
-        ] + ($this->variantInventoryIssuesCount > 0 ? ['variant_inventory_issues' => [
+        ] + ($this->imagesExhaustedSkipped > 0 ? ['images_exhausted_skipped' => $this->imagesExhaustedSkipped] : [])
+            + ($this->categoryImagesExhaustedSkipped > 0
+                ? ['category_images_exhausted_skipped' => $this->categoryImagesExhaustedSkipped] : [])
+            + ($this->variantInventoryIssuesCount > 0 ? ['variant_inventory_issues' => [
             'count' => $this->variantInventoryIssuesCount, 'samples' => $this->variantInventoryIssuesSamples,
         ]] : []) + ($this->textFieldsOmittedCount > 0 ? ['text_fields_omitted' => [
             'count' => $this->textFieldsOmittedCount, 'samples' => $this->textFieldsOmittedSamples,

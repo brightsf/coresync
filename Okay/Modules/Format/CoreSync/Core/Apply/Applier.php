@@ -145,11 +145,13 @@ class Applier
      */
     private $galleryContentAdopter;
     /**
-     * @var int|null Кап попыток на пути ТИКА (добор хвоста): выставляется в applyPendingImages(),
-     *      сбрасывается в apply(). null — полный проход, где кап НЕ действует: исчерпанные строки
-     *      переигрываются, семантика attempts не меняется ({@see Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS}).
+     * @var int Сколько исчерпанных failed-строк товарных картинок (attempts >= капа) эта фаза всё же
+     *      переигрывает. Кап ({@see Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS}) действует на обоих путях:
+     *      тик ставит 0 в applyPendingImages(), полный проход ставит
+     *      {@see Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET} в apply() (самовосстановление после
+     *      временного сбоя хоста без раздувания обмена). Категорийные картинки бюджета не имеют.
      */
-    private $imageTickRetryCap;
+    private $imageExhaustedReplayBudget = 0;
     /** @var int Manifest-selected schema major, pinned once per apply call. */
     private $schemaMajor = 1;
 
@@ -289,8 +291,8 @@ class Applier
         ?int $schemaMajor = null,
         ?string $sourceInstance = null
     ): string {
-        // Полный проход капа тика не знает: новая версия/force-reapply переигрывают и исчерпанный хвост.
-        $this->imageTickRetryCap = null;
+        // Полный проход тоже соблюдает кап попыток, но переигрывает ограниченное число исчерпанных строк.
+        $this->imageExhaustedReplayBudget = Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET;
         $this->v5Features = [];
         $this->v5RejectedFeatures = [];
         $this->v5RejectedOptions = [];
@@ -773,8 +775,8 @@ class Applier
      */
     public function applyPendingImages(callable $isCancelled, ApplyStats $stats, int $schemaMajor = 1): string
     {
-        // Путь тика: строки failed с исчерпанными попытками пропускаются обеими фазами.
-        $this->imageTickRetryCap = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
+        // Путь тика: строки failed с исчерпанными попытками пропускаются обеими фазами, бюджета нет.
+        $this->imageExhaustedReplayBudget = 0;
         $this->schemaMajor = $schemaMajor;
         if (!in_array($this->schemaMajor, Contract::SNAPSHOT_SCHEMA_MAJORS, true)) {
             throw new ManifestException('Неподдерживаемый schema major перед добором картинок');
@@ -6091,15 +6093,27 @@ class Applier
         // участвовать в reconciliation coarse marker после resetForReapply().
         $byProduct = []; // "localId\0productExternal" => list<row>
         $externalOf = []; // pair key => productExternal
+        $exhaustedRows = []; // list<[attempts, id]> исчерпанные failed-строки для отбора по бюджету
         foreach ($this->coresyncImagesEntity->find([]) as $imgRow) {
             $localId = (int) $imgRow->product_local_id;
             if ($localId <= 0) {
                 continue;
             }
+            if ($this->isImageRetryExhausted($imgRow)) {
+                $exhaustedRows[] = [(int) $imgRow->attempts, (int) $imgRow->id];
+            }
             $productExternal = (string) $imgRow->product_external_id;
             $groupKey = $localId . "\0" . $productExternal;
             $byProduct[$groupKey][] = $imgRow;
             $externalOf[$groupKey] = $productExternal;
+        }
+
+        // Бюджет переигровки исчерпанных строк: первыми с наименьшим attempts (попытка растит attempts,
+        // поэтому очередь вращается между проходами). Остальные исчерпанные строки пропускаются.
+        sort($exhaustedRows);
+        $replayIds = [];
+        foreach (array_slice($exhaustedRows, 0, max(0, $this->imageExhaustedReplayBudget)) as $exhausted) {
+            $replayIds[$exhausted[1]] = true;
         }
 
         foreach ($byProduct as $groupKey => $rows) {
@@ -6124,8 +6138,11 @@ class Applier
                     }
                     continue;
                 }
-                if ($this->isImageRetryExhausted($imgRow)) {
-                    // Тик исчерпанную строку не трогает вовсе: ни скачивания, ни попытки, ни записи.
+                if ($this->isImageRetryExhausted($imgRow) && !isset($replayIds[(int) $imgRow->id])) {
+                    // Исчерпанную строку вне бюджета фаза не трогает вовсе: ни скачивания, ни попытки,
+                    // ни записи (coarse-маркер товара и main_image считаются как раньше). Пропуск виден
+                    // счётчиком отчёта: images_failed не прячет проблему.
+                    $stats->imagesExhaustedSkipped++;
                     continue;
                 }
                 if ($this->mediaPreview !== null) {
@@ -6322,17 +6339,15 @@ class Applier
     }
 
     /**
-     * Исчерпана ли строка для ПУТИ ТИКА: failed с attempts >= капа. Общий предикат обеих очередей
-     * (у товарной и категорийной строк поля state/attempts одноимённые). На полном проходе кап не
-     * выставлен ($imageTickRetryCap === null) и метод всегда возвращает false.
+     * Исчерпана ли строка: failed с attempts >= капа. Общий предикат обеих очередей и обоих путей
+     * (тик и полный проход); у товарной и категорийной строк поля state/attempts одноимённые.
      *
      * @param object $row
      */
     private function isImageRetryExhausted($row): bool
     {
-        return $this->imageTickRetryCap !== null
-            && (string) $row->state === Contract::IMAGE_STATE_FAILED
-            && (int) $row->attempts >= $this->imageTickRetryCap;
+        return (string) ($row->state ?? '') === Contract::IMAGE_STATE_FAILED
+            && (int) ($row->attempts ?? 0) >= Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
     }
 
     /**
@@ -6466,7 +6481,9 @@ class Applier
         foreach ([Contract::IMAGE_STATE_PENDING, Contract::IMAGE_STATE_FAILED] as $state) {
             foreach ($this->coresyncCategoryImagesEntity->find(['state' => $state]) as $row) {
                 if ($this->isImageRetryExhausted($row)) {
-                    // Тик исчерпанную строку не трогает вовсе (и не считает её attempted).
+                    // Категорийная исчерпанная строка пропускается на обоих путях (бюджета нет): ни
+                    // скачивания, ни попытки, ни записи; пропуск виден счётчиком отчёта.
+                    $stats->categoryImagesExhaustedSkipped++;
                     continue;
                 }
                 $pending[(int) $row->id] = $row;

@@ -22,12 +22,17 @@ class CurlImageDownloader implements ImageDownloader
      */
     private const TERMINAL_ERROR_CODES = ['body_empty', 'header_mime', 'body_mime', 'size_mismatch'];
 
+    /** Общий таймаут одного запроса, секунды (до 1.11.2 было 1000). */
+    public const REQUEST_TIMEOUT_SECONDS = 60;
+
     /** @var Config */
     private $config;
     /** @var LoggerInterface|null */
     private $logger;
     /** @var string|null Safe machine code only (form reused from CategoryImageDownloader::lastErrorCode()). */
     private $lastErrorCode;
+    /** @var int|null HTTP-статус последнего ответа fetch(); null, если ответа не было или статус не проверялся. */
+    private $lastHttpStatus;
 
     public function __construct(Config $config, ?LoggerInterface $logger = null)
     {
@@ -38,6 +43,7 @@ class CurlImageDownloader implements ImageDownloader
     public function download(string $url): ?string
     {
         $this->lastErrorCode = null;
+        $this->lastHttpStatus = null;
         $url = trim($url);
         if ($url === '') {
             $this->lastErrorCode = 'empty_url';
@@ -68,6 +74,10 @@ class CurlImageDownloader implements ImageDownloader
             if (in_array($this->lastErrorCode, self::TERMINAL_ERROR_CODES, true)) {
                 // Invalid content is a property of the object at that URL, not of this attempt;
                 // burning the network-retry budget on it would only delay a deterministic failure.
+                break;
+            }
+            if ($this->isPermanentHttpFailure()) {
+                // 4xx (кроме 408/429) — свойство объекта по этому URL, повтор вернёт тот же отказ.
                 break;
             }
             if ($attempt < Contract::IMAGE_DOWNLOAD_RETRIES) {
@@ -107,6 +117,21 @@ class CurlImageDownloader implements ImageDownloader
     }
 
     /**
+     * Постоянный отказ сервера внутри прогона: HTTP 4xx, кроме 408 (Request Timeout) и 429 (Too Many
+     * Requests). Сетевые сбои и 5xx считаются временными и повторяются как раньше. Код ошибки для
+     * durable-строки остаётся `http_status`.
+     */
+    private function isPermanentHttpFailure(): bool
+    {
+        return $this->lastErrorCode === 'http_status'
+            && $this->lastHttpStatus !== null
+            && $this->lastHttpStatus >= 400
+            && $this->lastHttpStatus < 500
+            && $this->lastHttpStatus !== 408
+            && $this->lastHttpStatus !== 429;
+    }
+
+    /**
      * @return string|null тело ответа, ПРОШЕДШЕЕ проверку заголовка И тела (validatedBody()); null
      *                     при сбое — конкретную причину смотри через lastErrorCode()
      */
@@ -120,6 +145,7 @@ class CurlImageDownloader implements ImageDownloader
         }
         if ($raw['http_code'] !== 200) {
             $this->lastErrorCode = 'http_status';
+            $this->lastHttpStatus = (int) $raw['http_code'];
 
             return null;
         }
@@ -147,7 +173,7 @@ class CurlImageDownloader implements ImageDownloader
         // единице, которую можно прогнать без сети (REJECT-раунд 2 приёмки, xhigh: логика внутри
         // самого замыкания подменить нельзя, отсюда и невозможность её запереть тестом).
         $headerLines = [];
-        curl_setopt($ch, CURLOPT_TIMEOUT, 1000);
+        curl_setopt($ch, CURLOPT_TIMEOUT, self::REQUEST_TIMEOUT_SECONDS);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
         curl_setopt($ch, CURLOPT_ENCODING, '');

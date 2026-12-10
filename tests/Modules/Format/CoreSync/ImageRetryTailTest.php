@@ -15,8 +15,10 @@ require_once __DIR__ . '/Support/BuildsApplierEnv.php';
  *
  * Тик (applyPendingImages) переигрывает failed-строку, пока attempts < Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS,
  * и НЕ трогает исчерпанную вовсе: не качает, не считает попыткой, не пишет строку — иначе мёртвая
- * ссылка донора (404) переигрывается каждым тиком крона вечно. Полный apply (новая версия,
- * force-reapply) кап не применяет: исчерпанная строка там переигрывается как и раньше.
+ * ссылка донора (404) переигрывается каждым тиком крона вечно. С 1.11.2 кап действует и на полном
+ * проходе (иначе 603 мёртвые картинки качались заново каждым обменом), но полный проход
+ * переигрывает до Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET исчерпанных строк (с наименьшим
+ * attempts): так хвост самовосстанавливается после временного сбоя хоста, не тормозя обмен.
  */
 class ImageRetryTailTest extends TestCase
 {
@@ -133,40 +135,213 @@ class ImageRetryTailTest extends TestCase
     }
 
     /**
-     * B3 (замок, зелёный ДО и ПОСЛЕ капа). Кап живёт только на пути тика: полный apply переигрывает
-     * исчерпанную строку как и раньше — иначе «перепринять» перестало бы чинить хвост.
+     * B3. Полный проход соблюдает кап: исчерпанная строка сверх бюджета не качается, не считается
+     * попыткой, не пишется; пропуск виден счётчиком, а coarse-маркер товара и main_image от пропуска
+     * не меняются. Исчерпанных строк на одну больше бюджета, пропускается строка с наибольшим attempts.
      */
-    public function testFullApplyStillReplaysExhaustedProductImage(): void
+    public function testFullApplySkipsExhaustedProductImageBeyondBudgetAndKeepsItVisible(): void
     {
+        $total = Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET + 1;
         $env = $this->buildEnv();
-        $this->gz('products-0001.ndjson.gz', [
-            $this->productLine('1', 'phone', 'h1', [$this->variant('v1', 'SKU-A', '10.00', 1)], [
-                $this->image('https://cdn/a.jpg', 'hashA', 0),
-            ]),
-        ]);
+        $lines = [];
+        for ($i = 1; $i <= $total; $i++) {
+            $lines[] = $this->productLine((string) $i, 'p' . $i, 'h' . $i, [$this->variant('v' . $i, 'SKU-' . $i, '10.00', 1)], [
+                $this->image('https://cdn/' . $i . '.jpg', 'hash' . $i, 0),
+            ]);
+        }
+        $this->gz('products-0001.ndjson.gz', $lines);
         $this->runApply($env, $this->productsManifest());
 
-        $rowId = (int) array_keys($env->csimg->rows)[0];
-        $env->csimg->rows[$rowId]['state'] = Contract::IMAGE_STATE_FAILED;
-        $env->csimg->rows[$rowId]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + 4;
-        $env->csimg->rows[$rowId]['error_code'] = 'download_failed';
+        $env->downloader->failUrls = [];
+        $n = 0;
+        $skippedId = 0;
+        foreach (array_keys($env->csimg->rows) as $id) {
+            $env->csimg->rows[$id]['state'] = Contract::IMAGE_STATE_FAILED;
+            $env->csimg->rows[$id]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + $n;
+            $env->csimg->rows[$id]['error_code'] = 'http_status';
+            $env->csimg->rows[$id]['image_id'] = null;
+            $env->csimg->rows[$id]['filename'] = null;
+            $env->downloader->failUrls[] = $env->csimg->rows[$id]['url'];
+            $skippedId = (int) $id; // последняя = наибольший attempts
+            $n++;
+        }
+        foreach (array_keys($env->map->rows) as $mapId) {
+            $env->map->rows[$mapId]['image_state'] = Contract::IMAGE_STATE_FAILED;
+        }
+        $skippedBefore = $env->csimg->rows[$skippedId];
+        $skippedProductLocalId = (int) $skippedBefore['product_local_id'];
+        $mapBefore = $env->map->rows;
         $requestsBefore = count($env->downloader->requested);
+        $prodUpdatesBefore = count($env->prod->updateCalls);
 
         [$status, $stats] = $this->runApply($env, $this->productsManifest());
 
         self::assertSame(Contract::STATUS_APPLIED, $status);
         self::assertSame(
-            $requestsBefore + 1,
+            $requestsBefore + Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET,
             count($env->downloader->requested),
-            'полный apply не применяет кап тика'
+            'качается ровно бюджет'
         );
-        self::assertSame(1, $stats->imagesDownloaded);
-        self::assertSame(Contract::IMAGE_STATE_DONE, $env->csimg->rows[$rowId]['state']);
+        self::assertNotContains($skippedBefore['url'], array_slice($env->downloader->requested, $requestsBefore));
+        self::assertSame($skippedBefore, $env->csimg->rows[$skippedId], 'ни попытки, ни записи');
+        self::assertSame(1, $stats->imagesExhaustedSkipped, 'пропущенная исчерпанная строка видна в отчёте');
+        self::assertSame(1, $stats->toArray()['images_exhausted_skipped']);
         self::assertSame(
-            Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + 5,
-            (int) $env->csimg->rows[$rowId]['attempts'],
-            'семантика attempts в полном apply не меняется'
+            Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET,
+            $stats->imagesFailed,
+            'images_failed считает реальные неудачи, пропущенная в них не входит'
         );
+        self::assertSame($mapBefore, $env->map->rows, 'coarse image_state товаров не меняется');
+        foreach (array_slice($env->prod->updateCalls, $prodUpdatesBefore) as $call) {
+            self::assertFalse(
+                (int) $call[0] === $skippedProductLocalId && array_key_exists('main_image_id', $call[1]),
+                'main_image пропущенного товара не трогается'
+            );
+        }
+    }
+
+    /**
+     * B3b. Бюджет самовосстановления: за полный проход переигрывается не больше
+     * IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET исчерпанных строк, первыми с наименьшим attempts;
+     * строки под капом идут как раньше и бюджет не тратят; очередь вращается (попытка растит attempts).
+     */
+    public function testFullApplyReplaysOnlyBudgetedExhaustedRowsLowestAttemptsFirst(): void
+    {
+        $budget = Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET;
+        $exhaustedTotal = $budget + 3;
+        $env = $this->buildEnv();
+        $lines = [];
+        for ($i = 1; $i <= $exhaustedTotal + 1; $i++) {
+            $lines[] = $this->productLine((string) $i, 'p' . $i, 'h' . $i, [$this->variant('v' . $i, 'SKU-' . $i, '10.00', 1)], [
+                $this->image('https://cdn/' . $i . '.jpg', 'hash' . $i, 0),
+            ]);
+        }
+        $this->gz('products-0001.ndjson.gz', $lines);
+        $this->runApply($env, $this->productsManifest());
+
+        $urls = [];
+        $ids = array_keys($env->csimg->rows);
+        $env->downloader->failUrls = [];
+        // Строки 0..budget+2 исчерпаны с растущим attempts (в обратном порядке id, чтобы порядок не совпал с id);
+        // последняя строка под капом.
+        foreach ($ids as $n => $id) {
+            $urls[$id] = $env->csimg->rows[$id]['url'];
+            $env->csimg->rows[$id]['state'] = Contract::IMAGE_STATE_FAILED;
+            $env->csimg->rows[$id]['error_code'] = 'http_status';
+            $env->csimg->rows[$id]['attempts'] = $n < $exhaustedTotal
+                ? Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + ($exhaustedTotal - $n)
+                : Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS - 1;
+        }
+        $env->downloader->failUrls = array_values($urls);
+        $underCapId = $ids[$exhaustedTotal];
+        $before = $env->csimg->rows;
+        $expectedReplayed = $this->lowestAttemptsExhausted($env, $budget);
+        $env->downloader->requested = [];
+
+        [, $stats] = $this->runApply($env, $this->productsManifest());
+
+        $requestedIds = [];
+        foreach ($env->downloader->requested as $url) {
+            $requestedIds[] = array_search($url, $urls, true);
+        }
+        sort($requestedIds);
+        $expectedWithUnderCap = array_merge($expectedReplayed, [$underCapId]);
+        sort($expectedWithUnderCap);
+        self::assertSame($expectedWithUnderCap, $requestedIds, 'бюджет исчерпанных строк (наименьший attempts первыми) плюс строка под капом');
+        self::assertSame(3, $stats->imagesExhaustedSkipped);
+        self::assertSame($budget + 1, $stats->imagesFailed);
+        foreach ($ids as $id) {
+            if (in_array($id, $expectedWithUnderCap, true)) {
+                self::assertSame((int) $before[$id]['attempts'] + 1, (int) $env->csimg->rows[$id]['attempts']);
+            } else {
+                self::assertSame($before[$id], $env->csimg->rows[$id], 'пропущенная строка не тронута');
+            }
+        }
+
+        // Очередь вращается: следующий проход берёт снова строки с наименьшим attempts из текущих.
+        $expectedNext = $this->lowestAttemptsExhausted($env, $budget);
+        $env->downloader->requested = [];
+        $this->runApply($env, $this->productsManifest());
+        $nextIds = [];
+        foreach ($env->downloader->requested as $url) {
+            $nextIds[] = array_search($url, $urls, true);
+        }
+        // Строка под капом упала в прошлом проходе и сама стала исчерпанной: теперь она в общей очереди.
+        sort($nextIds);
+        sort($expectedNext);
+        self::assertSame($expectedNext, $nextIds);
+    }
+
+    /**
+     * B3c. Пути переигровки не сломаны капом: смена URL (новая строка, attempts=0), «перепринять
+     * полностью» (resetStatesToPending) и сброс ошибок (resetFailedAttempts) снимают исчерпанность, и
+     * полный проход качает строку.
+     */
+    public function testChangedUrlAndResetPathsStillReplayOnFullApply(): void
+    {
+        $env = $this->buildEnv();
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'phone', 'h1', [$this->variant('v1', 'SKU-A', '10.00', 1)], [
+                $this->image('https://cdn/old.jpg', 'hashOld', 0),
+            ]),
+        ]);
+        $this->runApply($env, $this->productsManifest());
+        $rowId = (int) array_keys($env->csimg->rows)[0];
+        $exhaust = static function () use ($env, $rowId): void {
+            $env->csimg->rows[$rowId]['state'] = Contract::IMAGE_STATE_FAILED;
+            $env->csimg->rows[$rowId]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + 40;
+            $env->csimg->rows[$rowId]['error_code'] = 'http_status';
+        };
+
+        // 1) смена URL: новый url_hash = новая строка с attempts=0, она качается.
+        $exhaust();
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'phone', 'h2', [$this->variant('v1', 'SKU-A', '10.00', 1)], [
+                $this->image('https://cdn/new.jpg', 'hashNew', 0),
+            ]),
+        ]);
+        $env->downloader->requested = [];
+        $this->runApply($env, $this->productsManifest());
+        self::assertContains('https://cdn/new.jpg', $env->downloader->requested, 'смена URL переигрывает');
+
+        // 2) reset-пути. SQL этих сбросов закреплён в ImageCountByStateTest (resetStatesToPending:
+        //    state=pending, attempts=0; resetFailedAttempts: attempts=0 у failed); здесь их результат
+        //    применяется к строке, и полный проход обязан её скачать.
+        $newId = 0;
+        foreach ($env->csimg->rows as $id => $row) {
+            if ($row['url'] === 'https://cdn/new.jpg') {
+                $newId = (int) $id;
+            }
+        }
+        $resets = [
+            'resetStatesToPending' => ['state' => Contract::IMAGE_STATE_PENDING, 'attempts' => 0, 'error_code' => null],
+            'resetFailedAttempts' => ['attempts' => 0, 'error_code' => null],
+        ];
+        foreach ($resets as $reset => $patch) {
+            $env->csimg->rows[$newId]['state'] = Contract::IMAGE_STATE_FAILED;
+            $env->csimg->rows[$newId]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + 40;
+            $env->csimg->rows[$newId]['error_code'] = 'http_status';
+            $env->csimg->rows[$newId] = array_merge($env->csimg->rows[$newId], $patch);
+            $env->downloader->requested = [];
+            [, $stats] = $this->runApply($env, $this->productsManifest());
+            self::assertContains('https://cdn/new.jpg', $env->downloader->requested, $reset . ' переигрывает строку');
+            self::assertSame(0, $stats->imagesExhaustedSkipped, $reset);
+        }
+    }
+
+    /** @return list<int> id исчерпанных failed-строк с наименьшим attempts (при равенстве меньший id), не больше $limit */
+    private function lowestAttemptsExhausted(object $env, int $limit): array
+    {
+        $rows = [];
+        foreach ($env->csimg->rows as $id => $row) {
+            if ($row['state'] === Contract::IMAGE_STATE_FAILED
+                && (int) $row['attempts'] >= Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS) {
+                $rows[] = [(int) $row['attempts'], (int) $id];
+            }
+        }
+        sort($rows);
+
+        return array_column(array_slice($rows, 0, $limit), 1);
     }
 
     /** B4. Неудача на тике считает попытку; на кап-й неудаче строка становится exhausted и следующий тик её не берёт. */
@@ -212,16 +387,12 @@ class ImageRetryTailTest extends TestCase
     }
 
     /**
-     * E (резюм r2, находка приёмки LOW-1). Кап живёт ровно один вызов и НЕ протекает из тика в
-     * следующий полный apply ТОГО ЖЕ инстанса Applier.
-     *
-     * Замок B3 меряет свежий инстанс, а в проде инстанс один на процесс: SyncRunner::run() зовёт
-     * doRun(), затем drainPendingPings(), который повторно входит в doRun() на том же $this->applier.
-     * То есть «тик взял добор хвоста (кап выставлен) → followup применил новую версию» достижимо в
-     * одном процессе, и без сброса капа на входе в apply() полный проход перестал бы переигрывать
-     * исчерпанный хвост — ровно тот дефект, который запрещает п.3 решения планировщика.
+     * E (резюм r2, находка приёмки LOW-1). Состояние тика не протекает в следующий полный apply
+     * ТОГО ЖЕ инстанса Applier (SyncRunner::run() зовёт doRun(), затем drainPendingPings() на том же
+     * $this->applier). Тик переигрывает 0 исчерпанных строк, полный проход обязан получить свой
+     * бюджет заново: иначе самовосстановление хвоста на полном проходе молча пропало бы.
      */
-    public function testTickCapDoesNotLeakIntoTheNextFullApplyOfTheSameApplierInstance(): void
+    public function testTickStateDoesNotLeakIntoTheNextFullApplyOfTheSameApplierInstance(): void
     {
         $env = $this->buildEnv();
         $this->gz('products-0001.ndjson.gz', [
@@ -237,37 +408,28 @@ class ImageRetryTailTest extends TestCase
         $env->csimg->rows[$rowId]['error_code'] = 'download_failed';
         $requestsBeforeTick = count($env->downloader->requested);
 
-        // 1) Тик: строка исчерпана, кап выставлен этим же вызовом — фаза её не трогает.
         $tickStats = new ApplyStats();
         $env->applier->applyPendingImages(static function (): bool {
             return false;
         }, $tickStats);
         $afterTick = $env->csimg->rows[$rowId];
 
-        self::assertSame(
-            $requestsBeforeTick,
-            count($env->downloader->requested),
-            'тик исчерпанную строку не берёт'
-        );
+        self::assertSame($requestsBeforeTick, count($env->downloader->requested), 'тик исчерпанную строку не берёт');
         self::assertSame(0, $tickStats->imagesDownloaded);
         self::assertSame(Contract::IMAGE_STATE_FAILED, $afterTick['state']);
 
-        // 2) Полный apply ТЕМ ЖЕ инстансом сразу после тика: кап обязан быть сброшен на входе.
         [$status, $stats] = $this->runApply($env, $this->productsManifest());
 
         self::assertSame(Contract::STATUS_APPLIED, $status);
         self::assertSame(
             $requestsBeforeTick + 1,
             count($env->downloader->requested),
-            'кап тика не протекает в следующий полный apply того же инстанса'
+            'полный apply того же инстанса после тика переигрывает исчерпанную строку в рамках бюджета'
         );
         self::assertSame(1, $stats->imagesDownloaded);
+        self::assertSame(0, $stats->imagesExhaustedSkipped);
         self::assertSame(Contract::IMAGE_STATE_DONE, $env->csimg->rows[$rowId]['state']);
-        self::assertSame(
-            (int) $afterTick['attempts'] + 1,
-            (int) $env->csimg->rows[$rowId]['attempts'],
-            'полный проход считает свою попытку как и раньше'
-        );
+        self::assertSame((int) $afterTick['attempts'] + 1, (int) $env->csimg->rows[$rowId]['attempts']);
     }
 
     /** @return array<string, mixed> */
