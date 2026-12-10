@@ -1,7 +1,7 @@
 <?php
 
-if ($argc !== 4) {
-    fwrite(STDERR, "usage: report.php <junit.xml> <expected-classes> <skip-count>\n");
+if ($argc !== 4 && $argc !== 6) {
+    fwrite(STDERR, "usage: report.php <junit.xml> <expected-classes> <skip-count> [<host-version> <host-skip-list.txt>]\n");
     exit(2);
 }
 
@@ -20,6 +20,19 @@ if (!$document->load($junit)) {
     exit(2);
 }
 
+// host-skip-list.txt: "<test file>\t<required Okay version>\t<reason>". A listed test may skip itself
+// only on a host of another Okay version (for example the 4.2.1 container test on a 4.5.2 host).
+$hostVersion = $argv[4] ?? '';
+$hostSkipFiles = [];
+if (isset($argv[5]) && is_readable($argv[5])) {
+    foreach (file($argv[5], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+        $fields = explode("\t", $line);
+        if ($line[0] !== '#' && count($fields) >= 3 && trim($fields[2]) !== '') {
+            $hostSkipFiles[trim($fields[0])] = trim($fields[1]);
+        }
+    }
+}
+
 $xpath = new DOMXPath($document);
 $classes = [];
 $tests = 0;
@@ -34,10 +47,14 @@ foreach ($xpath->query('//testcase') as $testcase) {
     $tests++;
     $skipped = $xpath->query('./skipped', $testcase);
     if ($skipped->length > 0) {
-        // A test that needs a different Okay host than the one under test (for example the 4.2.1
-        // container test on a 4.5.2 host) skips itself with this documented prefix; it is counted
-        // and printed as host_skips, anything else is an unexpected skip.
-        if (strpos(trim($skipped->item(0)->textContent), 'CORESYNC-HOST-SKIP:') === 0) {
+        $file = (string) $testcase->getAttribute('file');
+        $required = null;
+        foreach ($hostSkipFiles as $path => $version) {
+            if ($file !== '' && substr($file, -strlen(basename($path))) === basename($path)) {
+                $required = $version;
+            }
+        }
+        if ($required !== null && $hostVersion !== '' && $hostVersion !== $required) {
             $hostSkips++;
         } else {
             $unexpectedSkippedTests++;

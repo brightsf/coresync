@@ -1,0 +1,4 @@
+# One relative test-class path per line, TAB, the Okay version the test needs, TAB, a non-empty reason.
+# The test may skip itself (PHPUnit markTestSkipped) only on a host of another Okay version; report.php
+# counts such skips as host_skips in the CORESYNC-SUITE line. Any other skip stays an unexpected skip.
+tests/Modules/Format/CoreSync/Okay421ContainerTest.php	4.2.1	Needs the Okay 4.2.1 sources (Config version 4.2.1), where entities are not container services. RELEASING.md requires the second suite run on the 4.2.1 host (CORESYNC_OKAY_ROOT=artaz.ru), which executes it.

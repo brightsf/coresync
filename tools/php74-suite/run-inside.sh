@@ -37,4 +37,6 @@ php tools/php74-suite/phpunit.php \
   --configuration "$generated_config" \
   --log-junit "$junit"
 
-php tools/php74-suite/report.php "$junit" "$expected_classes" "$skip_count"
+host_version="$(sed -n "s/.*\$version = '\([0-9.]*\)'.*/\1/p" "${CORESYNC_OKAY_ROOT:-/host}/Okay/Core/Config.php" | head -n 1)"
+php tools/php74-suite/report.php "$junit" "$expected_classes" "$skip_count" \
+  "$host_version" tools/php74-suite/host-skip-list.txt

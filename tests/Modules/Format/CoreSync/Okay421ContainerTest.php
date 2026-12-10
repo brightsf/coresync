@@ -23,8 +23,9 @@ use Tests\Modules\Format\CoreSync\Support\HostContainer;
  * This test uses the host's real container, EntityFactory and entities; only the database is a fake.
  *
  * Needs the Okay 4.2.1 sources: run the suite with CORESYNC_OKAY_ROOT pointing at a 4.2.1 project
- * (RELEASING.md, second run). On any other host the test is skipped with a CORESYNC-HOST-SKIP reason,
- * which report.php counts and prints as host_skips (it is not an unexpected skip).
+ * (RELEASING.md, second run). On any other host the test skips itself with a CORESYNC-HOST-SKIP reason;
+ * tools/php74-suite/host-skip-list.txt documents it, so report.php counts it as host_skips instead of
+ * an unexpected skip. A skip on a 4.2.1 host would still fail the gate.
  */
 final class Okay421ContainerTest extends TestCase
 {
