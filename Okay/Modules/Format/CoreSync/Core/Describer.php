@@ -128,6 +128,7 @@ class Describer
         if ($this->settings->get(VariantInventoryStore::READY)) {
             $capabilities[VariantInventory::CAPABILITY] = ['version' => VariantInventory::VERSION];
             $capabilities[VariantInventory::RETURN_CONTEXT_CAPABILITY] = ['version' => VariantInventory::RETURN_CONTEXT_VERSION];
+            $capabilities[VariantInventory::OFFER_DETAILS_CAPABILITY] = ['version' => VariantInventory::OFFER_DETAILS_VERSION];
         }
         if ($this->settings->get(VariantIdentifiersStore::READY)) {
             $capabilities[VariantIdentifiersStore::CAPABILITY] = ['version' => VariantIdentifiersStore::VERSION];

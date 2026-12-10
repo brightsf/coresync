@@ -12,6 +12,12 @@ final class VariantInventory
     public const VERSION = '1.0.0';
     public const RETURN_CONTEXT_CAPABILITY = 'variant_inventory_return_context';
     public const RETURN_CONTEXT_VERSION = '1.0.0';
+    /** Rows carry supplier_sku, offer_url and purchase in addition to the legacy six keys. */
+    public const OFFER_DETAILS_CAPABILITY = 'variant_inventory_offer_details';
+    public const OFFER_DETAILS_VERSION = '1.0.0';
+    private const DETAIL_KEYS = ['supplier_sku', 'offer_url', 'purchase'];
+    private const SUPPLIER_SKU_MAX = 255;
+    private const OFFER_URL_MAX = 2048;
 
     /**
      * @param array $issues Rejected auxiliary links, identified without echoing their contents.
@@ -30,7 +36,10 @@ final class VariantInventory
 
         $rows = [];
         foreach ($block['rows'] as $row) {
-            if (!is_array($row) || count($row) !== 6
+            // Older cores send exactly 6 keys; cores that saw variant_inventory_offer_details send exactly 9.
+            $detailed = is_array($row) && count($row) === 9;
+            if (!is_array($row) || (count($row) !== 6 && !$detailed)
+                || ($detailed && array_diff(self::DETAIL_KEYS, array_keys($row)) !== [])
                 || !is_string($row['key'] ?? null) || !preg_match('/^[a-z][a-z0-9:_-]{0,127}$/D', $row['key'])
                 || !is_string($row['source'] ?? null) || trim($row['source']) === '' || strlen($row['source']) > 1024
                 || !array_key_exists('warehouse', $row) || ($row['warehouse'] !== null
@@ -54,10 +63,81 @@ final class VariantInventory
                 $issues[] = ['code' => 'invalid_core_path', 'row_key' => $row['key']];
                 $row['core_path'] = null;
             }
+            if ($detailed) {
+                $row = self::sanitizeDetails($row, $issues);
+            }
             $rows[$row['key']] = $row;
         }
         ksort($rows, SORT_STRING);
 
         return array_values($rows);
+    }
+
+    /**
+     * Offer details are auxiliary: a malformed value becomes null with an issue, the stock row stays.
+     * Values are never truncated or rewritten, only accepted byte-exact or dropped.
+     */
+    private static function sanitizeDetails(array $row, array &$issues): array
+    {
+        $sku = $row['supplier_sku'];
+        if ($sku !== null && (!is_string($sku)
+            || !preg_match('/^.{0,' . self::SUPPLIER_SKU_MAX . '}$/Dsu', $sku))) {
+            $issues[] = ['code' => 'invalid_supplier_sku', 'row_key' => $row['key']];
+            $row['supplier_sku'] = null;
+        }
+        if ($row['offer_url'] !== null && !self::isOfferUrl($row['offer_url'])) {
+            $issues[] = ['code' => 'invalid_offer_url', 'row_key' => $row['key']];
+            $row['offer_url'] = null;
+        }
+        $purchase = $row['purchase'];
+        if ($purchase !== null && (!is_array($purchase) || count($purchase) !== 2
+            || !is_string($purchase['amount'] ?? null) || !preg_match('/^[0-9]{1,20}(?:\.[0-9]{1,8})?$/D', $purchase['amount'])
+            || !is_string($purchase['currency'] ?? null) || !preg_match('/^[A-Z]{3}$/D', $purchase['currency']))) {
+            $issues[] = ['code' => 'invalid_purchase', 'row_key' => $row['key']];
+            $row['purchase'] = null;
+        }
+
+        return $row;
+    }
+
+    /** Absolute http(s) address without userinfo, whitespace or control characters. */
+    private static function isOfferUrl($url): bool
+    {
+        if (!is_string($url) || strlen($url) > self::OFFER_URL_MAX || preg_match('/[\x00-\x20\x7F]/', $url)
+            || !preg_match('~^https?://([^/?#]*)~i', $url, $authority) || strpos($authority[1], '@') !== false) {
+            return false;
+        }
+        $parts = parse_url($url);
+
+        return is_array($parts) && ($parts['host'] ?? '') !== '' && !isset($parts['user']) && !isset($parts['pass']);
+    }
+
+    /**
+     * Admin block view model: rows grouped by source in order of first appearance. Legacy rows
+     * (6 keys) get null details so both formats render in one layout.
+     *
+     * @param array<int, array> $rows accepted rows
+     * @return array<int, array{source:string, rows:array<int, array>}>
+     */
+    public static function displayGroups(array $rows): array
+    {
+        $groups = [];
+        $index = [];
+        foreach ($rows as $row) {
+            $row += ['supplier_sku' => null, 'offer_url' => null, 'purchase' => null];
+            $row['warehouse_label'] = $row['warehouse'] ?? 'По поставщику';
+            $row['observed_label'] = $row['observed_at'] === null
+                ? null : (new \DateTimeImmutable($row['observed_at']))->format('d.m.Y H:i');
+            $row['purchase_label'] = is_array($row['purchase'])
+                ? $row['purchase']['amount'] . ' ' . $row['purchase']['currency'] : null;
+            $source = (string) $row['source'];
+            if (!isset($index[$source])) {
+                $index[$source] = count($groups);
+                $groups[] = ['source' => $source, 'rows' => []];
+            }
+            $groups[$index[$source]]['rows'][] = $row;
+        }
+
+        return $groups;
     }
 }

@@ -3558,15 +3558,35 @@ class Applier
         }
 
         $seenV = array_fill_keys($seenVariants, true);
+        $vanished = [];
         foreach ($this->map->allLocalIds(Contract::ENTITY_VARIANT) as $externalId => $localVariantId) {
             if (!isset($seenV[$externalId])) {
-                $this->variantsEntity->update((int) $localVariantId, ['stock' => 0]); // явный 0; visible не трогаем
-                if ($this->inventoryVariantProducts !== [] && !isset($this->snapshotVariantIds[$externalId])) {
-                    $this->clearVariantInventory((string) $externalId, (int) $localVariantId);
-                }
-                $stats->stockZeroed++;
-                $stats->deactivated++;
+                $vanished[$externalId] = (int) $localVariantId;
             }
+        }
+        // Снимается только существующий вариант с ненулевым stock (NULL = бесконечный тоже снимается).
+        // Уже снятый вариант и устаревшая запись карты (варианта на сайте нет) пропускаются без записи
+        // и без счётчиков: иначе каждый обмен заново "снимает" те же варианты и раздувает отчёт.
+        $existing = [];
+        foreach (array_chunk($vanished, 500, true) as $chunk) {
+            foreach ($this->map->findEntityRows($this->variantsEntity, ['id' => array_values($chunk)]) as $variantRow) {
+                $existing[(int) $variantRow->id] = $variantRow;
+            }
+        }
+        foreach ($vanished as $externalId => $localVariantId) {
+            if (!isset($existing[$localVariantId])) {
+                continue;
+            }
+            if ($this->inventoryVariantProducts !== [] && !isset($this->snapshotVariantIds[$externalId])) {
+                $this->clearVariantInventory((string) $externalId, $localVariantId);
+            }
+            if ($this->map->changedVariantFields($existing[$localVariantId], ['stock' => 0]) === []) {
+                continue;
+            }
+            $this->variantsEntity->update($localVariantId, ['stock' => 0]); // явный 0; visible не трогаем
+            $existing[$localVariantId] = (object) ['id' => $localVariantId, 'stock' => 0]; // второй ключ карты на тот же вариант не считается
+            $stats->stockZeroed++;
+            $stats->deactivated++;
         }
 
         return false;

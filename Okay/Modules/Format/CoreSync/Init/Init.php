@@ -29,6 +29,7 @@ use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureValuesFilter;
 use Okay\Modules\Format\SeoFilter\Services\MetaSitemap;
 use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Core\Contract;
+use Okay\Modules\Format\CoreSync\Core\VariantInventory;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
 use Okay\Modules\Format\CoreSync\Core\SyncSchedule;
@@ -585,7 +586,7 @@ class Init extends AbstractInit
         $this->addBackendControllerPermission('CoreSyncAdmin', self::PERMISSION);
         $this->addBackendBlock('product_variant', 'variant_inventory.tpl',
             static function (VariantInventoryStore $store, Design $design, Settings $settings): void {
-                $design->assign('coresync_variant_inventory', []);
+                $design->assign('coresync_variant_inventory_groups', []);
                 if (!$settings->get(VariantInventoryStore::READY)) {
                     return;
                 }
@@ -602,13 +603,9 @@ class Init extends AbstractInit
                         array_column($variants, 'id'), VariantInventoryStore::scope($config)
                     );
                 }
-                $rows = $inventoryByProduct[$productId][(int) $variant->id] ?? [];
-                foreach ($rows as &$row) {
-                    $observed = $row['observed_at'];
-                    $row['observed_label'] = $observed === null ? null : (new \DateTimeImmutable($observed))->format('d.m.Y H:i');
-                }
-                unset($row);
-                $design->assign('coresync_variant_inventory', $rows);
+                $design->assign('coresync_variant_inventory_groups', VariantInventory::displayGroups(
+                    $inventoryByProduct[$productId][(int) $variant->id] ?? []
+                ));
                 $design->assign('coresync_inventory_origin', VariantInventoryStore::origin($config));
             }
         );
