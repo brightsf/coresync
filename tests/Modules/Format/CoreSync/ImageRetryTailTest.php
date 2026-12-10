@@ -377,6 +377,105 @@ class ImageRetryTailTest extends TestCase
     }
 
     /**
+     * Приёмка 1.11.2: у товара больше 10 мёртвых исчерпанных картинок не должны вставать в очередь
+     * навсегда. Внутри товара обычные строки идут первыми, исчерпанные по возрастанию attempts, а группы
+     * с исчерпанными строками последними: мёртвые строки вращаются, живые и чужие товары не голодают.
+     */
+    public function testManyDeadImagesInOneProductDoNotStarveOthers(): void
+    {
+        $env = $this->buildEnv();
+        $imgs = [];
+        for ($i = 0; $i < 14; $i++) {
+            $imgs[] = $this->image('https://cdn/a' . $i . '.jpg', str_repeat('q', $i + 1), $i);
+        }
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'p1', 'h1', [$this->variant('v1', 'S1', '10.00', 1)], $imgs),
+            $this->productLine('2', 'p2', 'h2', [$this->variant('v2', 'S2', '10.00', 1)], [$this->image('https://cdn/b.jpg', 'hb', 0)]),
+        ]);
+        $this->runApply($env, $this->productsManifest());
+        foreach (array_keys($env->csimg->rows) as $id) {
+            $env->csimg->rows[$id]['state'] = Contract::IMAGE_STATE_FAILED;
+            $env->csimg->rows[$id]['attempts'] = strpos($env->csimg->rows[$id]['url'], '/a') !== false
+                ? Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS : Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + 1;
+            $env->csimg->rows[$id]['image_id'] = null;
+            $env->csimg->rows[$id]['filename'] = null;
+        }
+        // a0..a11 мёртвые, a12, a13 и товар 2 живые.
+        $env->downloader->failUrls = array_map(static function (int $i): string {
+            return 'https://cdn/a' . $i . '.jpg';
+        }, range(0, 11));
+
+        for ($pass = 1; $pass <= 5; $pass++) {
+            $this->runApply($env, $this->productsManifest());
+        }
+
+        $state = [];
+        $attempts = [];
+        foreach ($env->csimg->rows as $row) {
+            $state[basename($row['url'])] = $row['state'];
+            $attempts[basename($row['url'])] = (int) $row['attempts'];
+        }
+        foreach (['a12.jpg', 'a13.jpg', 'b.jpg'] as $live) {
+            self::assertSame(Contract::IMAGE_STATE_DONE, $state[$live], $live . ' докачана за несколько проходов');
+        }
+        $dead = [];
+        for ($i = 0; $i < 12; $i++) {
+            $dead[] = $attempts['a' . $i . '.jpg'];
+        }
+        self::assertLessThanOrEqual(1, max($dead) - min($dead), 'мёртвые строки вращаются, а не сидят на первых десяти');
+    }
+
+    /**
+     * Позиция в галерее и main_image считаются из sort и не зависят от порядка обхода: строки
+     * скачиваются в порядке "обычные, затем исчерпанные по attempts", а галерея остаётся по sort.
+     */
+    public function testReplayOrderDoesNotChangeGalleryPositionsOrMainImage(): void
+    {
+        $env = $this->buildEnv();
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'p1', 'h1', [$this->variant('v1', 'S1', '10.00', 1)], [
+                $this->image('https://cdn/s0.jpg', 'h0', 0),
+                $this->image('https://cdn/s1.jpg', 'h1', 1),
+                $this->image('https://cdn/s2.jpg', 'h2', 2),
+            ]),
+        ]);
+        $this->runApply($env, $this->productsManifest());
+        $env->img->rows = [];
+        $env->prod->rows[1] = ['id' => 1, 'visible' => 1, 'main_image_id' => null];
+        $byUrl = [];
+        foreach ($env->csimg->rows as $id => $row) {
+            $byUrl[basename($row['url'])] = $id;
+            $env->csimg->rows[$id]['image_id'] = null;
+            $env->csimg->rows[$id]['filename'] = null;
+            $env->csimg->rows[$id]['state'] = Contract::IMAGE_STATE_FAILED;
+        }
+        // s2 обычная (под капом), s1 исчерпана с 5, s0 исчерпана с 9: порядок обхода s2, s1, s0.
+        $env->csimg->rows[$byUrl['s2.jpg']]['attempts'] = 0;
+        $env->csimg->rows[$byUrl['s1.jpg']]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
+        $env->csimg->rows[$byUrl['s0.jpg']]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + 4;
+        $env->downloader->requested = [];
+
+        $this->runApply($env, $this->productsManifest());
+
+        self::assertSame(
+            ['https://cdn/s2.jpg', 'https://cdn/s1.jpg', 'https://cdn/s0.jpg'],
+            $env->downloader->requested,
+            'порядок обхода: обычные, затем исчерпанные по возрастанию attempts'
+        );
+        $positionByUrlSort = [];
+        foreach ($env->csimg->rows as $row) {
+            self::assertSame(Contract::IMAGE_STATE_DONE, $row['state']);
+            $positionByUrlSort[(int) $row['sort']] = (int) $env->img->rows[(int) $row['image_id']]['position'];
+        }
+        self::assertSame([0 => 1, 1 => 2, 2 => 3], $positionByUrlSort, 'позиции галереи пишутся из sort');
+        self::assertSame(
+            (int) $env->csimg->rows[$byUrl['s0.jpg']]['image_id'],
+            (int) $env->prod->rows[1]['main_image_id'],
+            'main_image = картинка с минимальным sort'
+        );
+    }
+
+    /**
      * B3c. Пути переигровки не сломаны капом: смена URL (новая строка, attempts=0), «перепринять
      * полностью» (resetStatesToPending) и сброс ошибок (resetFailedAttempts) снимают исчерпанность, и
      * полный проход качает строку.

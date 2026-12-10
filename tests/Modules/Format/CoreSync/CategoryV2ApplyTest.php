@@ -263,6 +263,58 @@ class CategoryV2ApplyTest extends TestCase
         return ['host alive' => [true], 'host dead' => [false]];
     }
 
+    /** Бюджеты неудач товарной и категорийной фаз раздельные: 10 неудач у товаров не лишают категории своих 10. */
+    public function testProductAndCategoryFailureBudgetsAreIndependent(): void
+    {
+        $env = $this->env('grundfos');
+        $rows = [];
+        for ($i = 1; $i <= 12; $i++) {
+            $row = $this->row();
+            $row['external_id'] = (string) (900 + $i);
+            $row['data']['source_identity']['id'] = (string) (77 + $i);
+            $row['data']['translations'][0]['slug'] = 'nasosy-' . $i;
+            $row['data']['translations'][1]['slug'] = 'nasosy-' . $i;
+            $row['data']['image'] = [
+                'url' => 'https://cdn.example/category-' . $i . '.jpg',
+                'sha256' => str_repeat('b', 64),
+                'mime' => 'image/jpeg',
+                'bytes' => 123,
+            ];
+            $rows[] = $row;
+        }
+        $env->categoryDownloader->fail = true;
+        $this->gz($rows);
+        $this->applySnapshot($env);
+        foreach (array_keys($env->categoryImages->rows) as $id) {
+            $env->categoryImages->rows[$id]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
+        }
+        for ($i = 1; $i <= 12; $i++) {
+            $url = 'https://cdn.example/product-' . $i . '.jpg';
+            $env->csimg->add([
+                'product_external_id' => 'product-' . $i,
+                'product_local_id' => $i,
+                'url' => $url,
+                'url_hash' => str_pad((string) $i, 64, '0'),
+                'sort' => 0,
+                'state' => Contract::IMAGE_STATE_FAILED,
+                'attempts' => Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS,
+                'filename' => null,
+                'image_id' => null,
+                'content_sha256' => null,
+                'error_code' => 'http_status',
+            ]);
+            $env->imageDownloader->failUrls[] = $url;
+        }
+        $categoryRequestsBefore = count($env->categoryDownloader->requested);
+
+        [, $stats] = $this->applySnapshot($env);
+
+        $this->assertCount(10, $env->imageDownloader->requested, 'товарная фаза: 10 неудач');
+        $this->assertCount(10, array_slice($env->categoryDownloader->requested, $categoryRequestsBefore), 'категорийная фаза: свои 10 неудач');
+        $this->assertSame(2, $stats->imagesExhaustedSkipped);
+        $this->assertSame(2, $stats->categoryImagesExhaustedSkipped);
+    }
+
     public function testPendingOnlyEntrypointCatchesUpCategoryWithoutRedownloadingDoneProduct(): void
     {
         $env = $this->env('grundfos');

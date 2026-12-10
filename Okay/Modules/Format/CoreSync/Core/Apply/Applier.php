@@ -6110,18 +6110,18 @@ class Applier
             }
         }
 
-        // Исчерпанные строки переигрываются в пределах бюджета неудач; чтобы очередь вращалась, группы с
-        // исчерпанными строками идут первыми, с наименьшим attempts вперёд. Остальные (pending и
-        // failed под капом) качаются все, их порядок не важен.
+        // Исчерпанные строки переигрываются в пределах бюджета неудач. Группы без исчерпанных строк идут
+        // первыми (зависший хост не держит новые картинки), группы с исчерпанными последними, между
+        // собой по наименьшему attempts: так очередь вращается. Внутри товара порядок обхода ниже.
         $order = [];
         $position = 0;
         foreach (array_keys($byProduct) as $groupKey) {
-            $order[] = [$groupMinExhausted[$groupKey] ?? PHP_INT_MAX, $position++, $groupKey];
+            $order[] = [isset($groupMinExhausted[$groupKey]) ? 1 : 0, $groupMinExhausted[$groupKey] ?? 0, $position++, $groupKey];
         }
         sort($order);
         $ordered = [];
         foreach ($order as $entry) {
-            $ordered[$entry[2]] = $byProduct[$entry[2]];
+            $ordered[$entry[3]] = $byProduct[$entry[3]];
         }
         $byProduct = $ordered;
         $this->exhaustedFailuresLeft = $this->imageExhaustedReplayBudget;
@@ -6137,8 +6137,16 @@ class Applier
                 return Contract::STATUS_CANCELLED;
             }
 
-            usort($rows, static function ($a, $b): int {
-                return (int) $a->sort <=> (int) $b->sort;
+            // Порядок обхода: обычные строки по sort, затем исчерпанные по возрастанию attempts (при равенстве
+            // по sort). Иначе у товара с десятками мёртвых строк первые по sort сжигали бы бюджет каждый
+            // проход, а остальные не пробовались никогда. Позиция в галерее и main_image считаются из sort
+            // и от порядка обхода не зависят.
+            usort($rows, function ($a, $b): int {
+                $aExhausted = $this->isImageRetryExhausted($a);
+                $bExhausted = $this->isImageRetryExhausted($b);
+
+                return [(int) $aExhausted, $aExhausted ? (int) $a->attempts : 0, (int) $a->sort]
+                    <=> [(int) $bExhausted, $bExhausted ? (int) $b->attempts : 0, (int) $b->sort];
             });
 
             foreach ($rows as $imgRow) {
