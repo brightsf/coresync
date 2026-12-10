@@ -6,8 +6,6 @@ use Aura\Sql\ExtendedPdo;
 use Okay\Core\Config;
 use Okay\Core\Design;
 use Okay\Core\Modules\Modules;
-use Okay\Entities\FeaturesEntity;
-use Okay\Entities\FeaturesValuesEntity;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
 use Okay\Core\OkayContainer\Reference\ServiceReference as SR;
@@ -90,7 +88,7 @@ return [
     ],
     CategoryFeaturePlatformAdapter::class => $useOkay421Adapter
         ? ['class' => Okay421CategoryFeatureAdapter::class,
-            'arguments' => [new SR(FeaturesEntity::class), new SR(FeaturesValuesEntity::class), new SR(Settings::class)]]
+            'arguments' => [new SR(EntityFactory::class), new SR(Settings::class)]]
         : ['class' => Okay452CategoryFeatureAdapter::class, 'arguments' => [new SR(EntityFactory::class)]],
     CategoryFeatureSettingsExtender::class => [
         'class' => CategoryFeatureSettingsExtender::class,

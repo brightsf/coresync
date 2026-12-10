@@ -12,6 +12,7 @@ namespace Okay\Modules\Format\CoreSync\Frontend {
 }
 
 namespace Tests\Modules\Format\CoreSync {
+    use Okay\Core\EntityFactory;
     use Okay\Core\Settings;
     use Okay\Entities\FeaturesEntity;
     use Okay\Entities\FeaturesValuesEntity;
@@ -29,7 +30,7 @@ namespace Tests\Modules\Format\CoreSync {
             $features->expects(self::once())->method('find')
                 ->with(['id' => [9, 4, 12], 'visible' => 1])->willReturn([$visible, $switch]);
             $values = $this->createMock(FeaturesValuesEntity::class);
-            $adapter = new Okay421CategoryFeatureAdapter($features, $values);
+            $adapter = new Okay421CategoryFeatureAdapter($this->entityFactory($features, $values));
 
             $result = $adapter->catalogFeatures(30, [9, 4, 12], [7 => $on]);
             self::assertSame([9, 4], array_keys($result));
@@ -49,7 +50,10 @@ namespace Tests\Modules\Format\CoreSync {
             $settings->method('get')->with('format__filter_available_feature')->willReturn('20');
             $features = $this->createMock(FeaturesEntity::class);
             $features->expects(self::once())->method('find')->with(['id' => [20], 'visible' => 1])->willReturn([$available]);
-            $adapter = new Okay421CategoryFeatureAdapter($features, $this->createMock(FeaturesValuesEntity::class), $settings);
+            $adapter = new Okay421CategoryFeatureAdapter(
+                $this->entityFactory($features, $this->createMock(FeaturesValuesEntity::class)),
+                $settings
+            );
 
             $result = $adapter->catalogFeatures(30, [], [21 => $unrelated, 20 => $available]);
             self::assertSame([20], array_keys($result));
@@ -77,7 +81,7 @@ namespace Tests\Modules\Format\CoreSync {
                 (object) ['id' => 4, 'feature_id' => 9, 'value' => '0'],
                 (object) ['id' => 2, 'feature_id' => 9, 'value' => '20 л/хв'],
             ]);
-            $adapter = new Okay421CategoryFeatureAdapter($features, $values);
+            $adapter = new Okay421CategoryFeatureAdapter($this->entityFactory($features, $values));
 
             self::assertSame([
                 100 => [
@@ -88,6 +92,17 @@ namespace Tests\Modules\Format\CoreSync {
             ], $adapter->previewValues([100, 200, 300], [9, 4]));
             self::assertSame([], $adapter->previewValues([100], []));
             self::assertSame([], $adapter->previewValues([], [9]));
+        }
+
+        private function entityFactory(FeaturesEntity $features, FeaturesValuesEntity $values): EntityFactory
+        {
+            $factory = $this->createMock(EntityFactory::class);
+            $factory->method('get')->willReturnMap([
+                [FeaturesEntity::class, $features],
+                [FeaturesValuesEntity::class, $values],
+            ]);
+
+            return $factory;
         }
     }
 }

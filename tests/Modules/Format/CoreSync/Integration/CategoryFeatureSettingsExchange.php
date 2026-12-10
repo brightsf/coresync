@@ -52,7 +52,7 @@ final class CategoryFeatureSettingsExchange extends TestCase
         $values->method('find')->willReturn([$flowValue]);
         $settings = $this->createMock(Settings::class);
         $settings->method('get')->with('format__filter_available_feature')->willReturn('20');
-        $adapter = new Okay421CategoryFeatureAdapter($features, $values, $settings);
+        $adapter = new Okay421CategoryFeatureAdapter($this->entityFactory($features, $values), $settings);
         $flow->features_values = [$flowValue];
         $legacy->features_values = [$legacyValue];
         $size->features_values = [$sizeValue];
@@ -303,5 +303,16 @@ final class CategoryFeatureSettingsExchange extends TestCase
     private function host(): string
     {
         return getenv('CORESYNC_OKAY_ROOT') ?: '/host';
+    }
+
+    private function entityFactory(FeaturesEntity $features, FeaturesValuesEntity $values): EntityFactory
+    {
+        $factory = $this->createMock(EntityFactory::class);
+        $factory->method('get')->willReturnMap([
+            [FeaturesEntity::class, $features],
+            [FeaturesValuesEntity::class, $values],
+        ]);
+
+        return $factory;
     }
 }

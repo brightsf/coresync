@@ -2,6 +2,7 @@
 
 namespace Okay\Modules\Format\CoreSync\Frontend;
 
+use Okay\Core\EntityFactory;
 use Okay\Core\Settings;
 use Okay\Entities\FeaturesEntity;
 use Okay\Entities\FeaturesValuesEntity;
@@ -9,14 +10,13 @@ use Okay\Entities\FeaturesValuesEntity;
 /** Reads Artaz dictionaries in the current Okay language after CoreSync has resolved local IDs. */
 final class Okay421CategoryFeatureAdapter implements CategoryFeaturePlatformAdapter
 {
-    private FeaturesEntity $features;
-    private FeaturesValuesEntity $values;
+    private EntityFactory $entityFactory;
     private ?Settings $settings;
 
-    public function __construct(FeaturesEntity $features, FeaturesValuesEntity $values, ?Settings $settings = null)
+    /** Okay 4.2.1 entities are not container services: they are handed out by EntityFactory->get(). */
+    public function __construct(EntityFactory $entityFactory, ?Settings $settings = null)
     {
-        $this->features = $features;
-        $this->values = $values;
+        $this->entityFactory = $entityFactory;
         $this->settings = $settings;
     }
 
@@ -59,9 +59,11 @@ final class Okay421CategoryFeatureAdapter implements CategoryFeaturePlatformAdap
             return [];
         }
 
+        /** @var FeaturesValuesEntity $valuesEntity */
+        $valuesEntity = $this->entityFactory->get(FeaturesValuesEntity::class);
         $requested = array_fill_keys($productIds, true);
         $productsByValue = [];
-        foreach ($this->values->getProductValuesIds($productIds) as $link) {
+        foreach ($valuesEntity->getProductValuesIds($productIds) as $link) {
             if (isset($requested[$link->product_id])) {
                 $productsByValue[(int) $link->value_id][(int) $link->product_id] = true;
             }
@@ -71,7 +73,7 @@ final class Okay421CategoryFeatureAdapter implements CategoryFeaturePlatformAdap
         }
 
         $byProduct = [];
-        foreach ($this->values->find(['id' => array_keys($productsByValue), 'feature_id' => array_keys($features)]) as $value) {
+        foreach ($valuesEntity->find(['id' => array_keys($productsByValue), 'feature_id' => array_keys($features)]) as $value) {
             if (!isset($features[$value->feature_id]) || $value->value === null || $value->value === '') {
                 continue;
             }
@@ -102,8 +104,10 @@ final class Okay421CategoryFeatureAdapter implements CategoryFeaturePlatformAdap
             return [];
         }
 
+        /** @var FeaturesEntity $featuresEntity */
+        $featuresEntity = $this->entityFactory->get(FeaturesEntity::class);
         $byId = [];
-        foreach ($this->features->find(['id' => $orderedIds, 'visible' => 1]) as $feature) {
+        foreach ($featuresEntity->find(['id' => $orderedIds, 'visible' => 1]) as $feature) {
             $byId[(int) $feature->id] = $feature;
         }
 
