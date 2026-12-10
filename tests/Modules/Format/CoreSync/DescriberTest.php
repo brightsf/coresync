@@ -92,8 +92,11 @@ class DescriberTest extends TestCase
             $caps = $describe->describe()['capabilities'];
             if ($ready) {
                 self::assertSame(['version'=>'1.0.0'], $caps['variant_inventory_return_context'] ?? null);
+                self::assertSame(['version'=>'1.0.0'], $caps['variant_inventory_offer_details'] ?? null);
+                self::assertSame(['version'=>'1.0.0'], $caps['variant_inventory'] ?? null, 'base inventory stays 1.0.0 for older cores');
             } else {
                 self::assertArrayNotHasKey('variant_inventory_return_context', $caps);
+                self::assertArrayNotHasKey('variant_inventory_offer_details', $caps);
             }
         }
     }

@@ -49,10 +49,10 @@ final class VariantInventoryPathTest extends TestCase
         $smarty=new \Smarty();$dir=sys_get_temp_dir().'/p4-inventory-smarty-'.uniqid();mkdir($dir);$smarty->setCompileDir($dir);
         try {
             $smarty->assign('coresync_inventory_origin','https://core.example');
-            $row=$this->row('offer:1',$path);$row['observed_label']='';$smarty->assign('coresync_variant_inventory',[$row]);
+            $row=$this->row('offer:1',$path);$smarty->assign('coresync_variant_inventory_groups',VariantInventory::displayGroups([$row]));
             $template=dirname(__DIR__,4).'/Okay/Modules/Format/CoreSync/Backend/design/html/variant_inventory.tpl';
             $html=$smarty->fetch($template);self::assertStringContainsString('href="https://core.example'.htmlspecialchars($path,ENT_QUOTES,'UTF-8').'"',$html);
-            $row['core_path']=null;$smarty->assign('coresync_variant_inventory',[$row]);$html=$smarty->fetch($template);self::assertStringNotContainsString('<a ',$html);self::assertStringContainsString('Supplier',$html);
+            $row['core_path']=null;$smarty->assign('coresync_variant_inventory_groups',VariantInventory::displayGroups([$row]));$html=$smarty->fetch($template);self::assertStringNotContainsString('<a ',$html);self::assertStringContainsString('Supplier',$html);
         } finally {foreach(glob($dir.'/*')as$f)unlink($f);rmdir($dir);}
     }
     public function testV5ValidationPreservesRawPayloadAndHashDespiteBadLink(): void

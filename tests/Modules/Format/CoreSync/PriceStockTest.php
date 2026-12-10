@@ -112,6 +112,41 @@ class PriceStockTest extends TestCase
         $this->assertTrue($this->hasStockZeroFor($env->var, 2), 'вариант v2 (id2) → stock=0 явным нулём');
     }
 
+    /**
+     * 1.11.0: a mapped variant missing from the snapshot is zeroed once. A repeated exchange with the
+     * same absent variant (stock already 0) and a stale map row (variant deleted on the site) neither
+     * write nor count as stock_zeroed/deactivated.
+     */
+    public function testRepeatedAbsenceAndStaleMapRowNeitherWriteNorCount(): void
+    {
+        $env = $this->buildEnv();
+        $this->seedLinked($env);
+        $env->var->projectStockLikeOkay = true;
+        // Variant 3 is unlimited (stock NULL): not 0, so it is zeroed on the first absence.
+        $env->var->rows[3] = ['id' => 3, 'product_id' => 100, 'sku' => 'SKU-C', 'external_id' => 'v3', 'price' => '1700.00', 'stock' => null];
+        $env->map->add(['entity_type' => 'variant', 'external_id' => 'v3', 'local_id' => 3, 'applied_hash' => 'old3', 'image_state' => null]);
+        // Stale map row: core variant 8429 maps to a site variant that no longer exists.
+        $env->map->add(['entity_type' => 'variant', 'external_id' => '8429', 'local_id' => 8429, 'applied_hash' => 'old8429', 'image_state' => null]);
+        $this->gz('products-0001.ndjson.gz', [
+            $this->productLine('1', 'phone', 'ph', [$this->variant('v1', 'SKU-A', '1500.00', 5)]),
+        ]);
+
+        [$status, $stats] = $this->runApply($env, $this->productsManifest('price_stock'));
+        $this->assertSame(Contract::STATUS_APPLIED, $status);
+        $this->assertSame(2, $stats->stockZeroed, 'v2 (stock 3) and v3 (unlimited) zeroed once');
+        $this->assertSame(2, $stats->deactivated);
+        $this->assertTrue($this->hasStockZeroFor($env->var, 2));
+        $this->assertTrue($this->hasStockZeroFor($env->var, 3));
+        $this->assertFalse($this->hasUpdateFor($env->var, 8429), 'stale map row is not written');
+
+        $updatesAfterFirst = $env->var->updateCalls;
+        [$repeatStatus, $repeat] = $this->runApply($env, $this->productsManifest('price_stock'));
+        $this->assertSame(Contract::STATUS_APPLIED, $repeatStatus);
+        $this->assertSame($updatesAfterFirst, $env->var->updateCalls, 'repeat writes nothing');
+        $this->assertSame(0, $repeat->stockZeroed);
+        $this->assertSame(0, $repeat->deactivated);
+    }
+
     public function testThresholdOverTwentyPercentHeldSkipsZeroing(): void
     {
         $env = $this->buildEnv();
@@ -229,6 +264,17 @@ class PriceStockTest extends TestCase
 
         $this->assertSame(Contract::STATUS_BOUND, $status, 'пустая карта + непустой каталог → bind');
         $this->assertSame(2, $stats->bound, '1 товар + 1 вариант связаны');
+    }
+
+    private function hasUpdateFor($var, int $id): bool
+    {
+        foreach ($var->updateCalls as $call) {
+            if ((int) $call[0] === $id) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function hasStockZeroFor($var, int $id): bool
