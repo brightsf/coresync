@@ -17,8 +17,8 @@ require_once __DIR__ . '/Support/BuildsApplierEnv.php';
  * и НЕ трогает исчерпанную вовсе: не качает, не считает попыткой, не пишет строку — иначе мёртвая
  * ссылка донора (404) переигрывается каждым тиком крона вечно. С 1.11.2 кап действует и на полном
  * проходе (иначе 603 мёртвые картинки качались заново каждым обменом), но полный проход
- * переигрывает до Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET исчерпанных строк (с наименьшим
- * attempts): так хвост самовосстанавливается после временного сбоя хоста, не тормозя обмен.
+ * переигрывает исчерпанные строки (с наименьшим attempts вперёд), пока неудач не больше
+ * Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET (успех бюджет не тратит): так хвост самовосстанавливается после временного сбоя хоста, не тормозя обмен.
  */
 class ImageRetryTailTest extends TestCase
 {
@@ -270,6 +270,110 @@ class ImageRetryTailTest extends TestCase
         sort($nextIds);
         sort($expectedNext);
         self::assertSame($expectedNext, $nextIds);
+    }
+
+    /**
+     * Seeds $count products with one image each through a real full apply, then turns every row into an
+     * exhausted failed row. $attempts(int $n): attempts of the n-th row (0-based).
+     *
+     * @return array<int, int> row id => n
+     */
+    private function seedExhausted(object $env, int $count, callable $attempts): array
+    {
+        $lines = [];
+        for ($i = 1; $i <= $count; $i++) {
+            $lines[] = $this->productLine((string) $i, 'p' . $i, 'h' . $i, [$this->variant('v' . $i, 'SKU-' . $i, '10.00', 1)], [
+                $this->image('https://cdn/' . $i . '.jpg', 'hash' . $i, 0),
+            ]);
+        }
+        $this->gz('products-0001.ndjson.gz', $lines);
+        $this->runApply($env, $this->productsManifest());
+        $ids = [];
+        $n = 0;
+        foreach (array_keys($env->csimg->rows) as $id) {
+            $env->csimg->rows[$id]['state'] = Contract::IMAGE_STATE_FAILED;
+            $env->csimg->rows[$id]['attempts'] = $attempts($n);
+            $env->csimg->rows[$id]['error_code'] = 'http_status';
+            $env->csimg->rows[$id]['image_id'] = null;
+            $env->csimg->rows[$id]['filename'] = null;
+            $ids[(int) $id] = $n++;
+        }
+        $env->downloader->requested = [];
+
+        return $ids;
+    }
+
+    /** Бюджет считает НЕУДАЧИ: ожил хост, весь исчерпанный хвост (30 строк) докачан за один проход. */
+    public function testSuccessfulReplaysDoNotSpendTheBudget(): void
+    {
+        $env = $this->buildEnv();
+        $ids = $this->seedExhausted($env, 30, static function (int $n): int {
+            return Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + $n;
+        });
+
+        [, $stats] = $this->runApply($env, $this->productsManifest());
+
+        self::assertCount(30, $env->downloader->requested);
+        self::assertSame(30, $stats->imagesDownloaded);
+        self::assertSame(0, $stats->imagesFailed);
+        self::assertSame(0, $stats->imagesExhaustedSkipped);
+        foreach (array_keys($ids) as $id) {
+            self::assertSame(Contract::IMAGE_STATE_DONE, $env->csimg->rows[$id]['state']);
+        }
+    }
+
+    /** Мёртвый хост: из 30 исчерпанных ровно 10 попыток, 20 пропущены и видны в отчёте. */
+    public function testDeadHostStopsAfterTenFailedReplays(): void
+    {
+        $env = $this->buildEnv();
+        $ids = $this->seedExhausted($env, 30, static function (int $n): int {
+            return Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + $n;
+        });
+        foreach ($env->csimg->rows as $row) {
+            $env->downloader->failUrls[] = $row['url'];
+        }
+
+        [, $stats] = $this->runApply($env, $this->productsManifest());
+
+        self::assertCount(Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET, $env->downloader->requested);
+        self::assertSame(10, $stats->imagesFailed);
+        self::assertSame(20, $stats->imagesExhaustedSkipped);
+        // ровно строки с наименьшим attempts
+        $tried = [];
+        foreach ($env->csimg->rows as $id => $row) {
+            if ((int) $row['attempts'] > Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + $ids[$id]) {
+                $tried[] = $ids[$id];
+            }
+        }
+        sort($tried);
+        self::assertSame(range(0, 9), $tried);
+    }
+
+    /** 12 мёртвых с attempts 50 и 5 живых с attempts 5: живые идут раньше и докачаны в том же проходе. */
+    public function testLiveExhaustedRowsAreNotStarvedByDeadOnes(): void
+    {
+        $env = $this->buildEnv();
+        $ids = $this->seedExhausted($env, 17, static function (int $n): int {
+            return $n < 12 ? 50 : Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
+        });
+        $liveIds = [];
+        foreach ($env->csimg->rows as $id => $row) {
+            if ($ids[$id] < 12) {
+                $env->downloader->failUrls[] = $row['url'];
+            } else {
+                $liveIds[] = $id;
+            }
+        }
+
+        [, $stats] = $this->runApply($env, $this->productsManifest());
+
+        foreach ($liveIds as $id) {
+            self::assertSame(Contract::IMAGE_STATE_DONE, $env->csimg->rows[$id]['state'], 'живые докачаны в этом же проходе');
+        }
+        self::assertSame(5, $stats->imagesDownloaded);
+        self::assertSame(10, $stats->imagesFailed);
+        self::assertSame(2, $stats->imagesExhaustedSkipped);
+        self::assertCount(15, $env->downloader->requested);
     }
 
     /**

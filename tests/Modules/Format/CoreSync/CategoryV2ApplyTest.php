@@ -206,33 +206,61 @@ class CategoryV2ApplyTest extends TestCase
         $this->assertCount(2, $env->categoryDownloader->requested);
     }
 
-    /** 1.11.2: полный проход соблюдает кап и для категорий (там просто кап, без бюджета), пропуск виден в отчёте. */
-    public function testFullApplySkipsExhaustedCategoryImage(): void
+    /**
+     * 1.11.2: категории: тот же бюджет неудач (10), свой счётчик. Живой хост: все исчерпанные
+     * докачаны; мёртвый: ровно 10 попыток, остальные пропущены и видны в отчёте.
+     *
+     * @dataProvider categoryHostOutcomes
+     */
+    public function testFullApplyCategoryExhaustedRowsFollowTheFailureBudget(bool $hostAlive): void
     {
         $env = $this->env('grundfos');
-        $row = $this->row();
-        $row['data']['image'] = [
-            'url' => 'https://cdn.example/category.jpg',
-            'sha256' => str_repeat('b', 64),
-            'mime' => 'image/jpeg',
-            'bytes' => 123,
-        ];
+        $rows = [];
+        for ($i = 1; $i <= 30; $i++) {
+            $row = $this->row();
+            $row['external_id'] = (string) (900 + $i);
+            $row['data']['source_identity']['id'] = (string) (77 + $i);
+            $row['data']['translations'][0]['slug'] = 'nasosy-' . $i;
+            $row['data']['translations'][1]['slug'] = 'nasosy-' . $i;
+            $row['data']['image'] = [
+                'url' => 'https://cdn.example/category-' . $i . '.jpg',
+                'sha256' => str_repeat('b', 64),
+                'mime' => 'image/jpeg',
+                'bytes' => 123,
+            ];
+            $rows[] = $row;
+        }
         $env->categoryDownloader->fail = true;
-        $this->gz([$row]);
+        $this->gz($rows);
         $this->applySnapshot($env);
-        $id = (int) array_keys($env->categoryImages->rows)[0];
-        $env->categoryImages->rows[$id]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS;
-        $before = $env->categoryImages->rows[$id];
+        $this->assertCount(30, $env->categoryImages->rows);
+        $n = 0;
+        foreach (array_keys($env->categoryImages->rows) as $id) {
+            $env->categoryImages->rows[$id]['attempts'] = Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS + $n++;
+        }
         $requestsBefore = count($env->categoryDownloader->requested);
+        $env->categoryDownloader->fail = !$hostAlive;
 
-        $env->categoryDownloader->fail = false;
         [, $stats] = $this->applySnapshot($env);
 
-        $this->assertCount($requestsBefore, $env->categoryDownloader->requested, 'исчерпанная категорийная строка не качается');
-        $this->assertSame($before, $env->categoryImages->rows[$id]);
-        $this->assertSame(0, $stats->categoryImagesFailed);
-        $this->assertSame(1, $stats->categoryImagesExhaustedSkipped);
-        $this->assertSame(1, $stats->toArray()['category_images_exhausted_skipped']);
+        $requested = count($env->categoryDownloader->requested) - $requestsBefore;
+        if ($hostAlive) {
+            $this->assertSame(30, $requested);
+            $this->assertSame(0, $stats->categoryImagesFailed);
+            $this->assertSame(0, $stats->categoryImagesExhaustedSkipped);
+            $this->assertArrayNotHasKey('category_images_exhausted_skipped', $stats->toArray());
+        } else {
+            $this->assertSame(Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET, $requested);
+            $this->assertSame(10, $stats->categoryImagesFailed);
+            $this->assertSame(20, $stats->categoryImagesExhaustedSkipped);
+            $this->assertSame(20, $stats->toArray()['category_images_exhausted_skipped']);
+        }
+    }
+
+    /** @return array<string, array{0: bool}> */
+    public function categoryHostOutcomes(): array
+    {
+        return ['host alive' => [true], 'host dead' => [false]];
     }
 
     public function testPendingOnlyEntrypointCatchesUpCategoryWithoutRedownloadingDoneProduct(): void

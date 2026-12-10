@@ -145,13 +145,15 @@ class Applier
      */
     private $galleryContentAdopter;
     /**
-     * @var int Сколько исчерпанных failed-строк товарных картинок (attempts >= капа) эта фаза всё же
-     *      переигрывает. Кап ({@see Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS}) действует на обоих путях:
-     *      тик ставит 0 в applyPendingImages(), полный проход ставит
-     *      {@see Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET} в apply() (самовосстановление после
-     *      временного сбоя хоста без раздувания обмена). Категорийные картинки бюджета не имеют.
+     * @var int Бюджет НЕУДАЧНЫХ переигровок исчерпанных failed-строк (attempts >= капа) на одну фазу
+     *      картинок. Кап ({@see Contract::IMAGE_TICK_RETRY_MAX_ATTEMPTS}) действует на обоих путях:
+     *      тик ставит 0 в applyPendingImages() (исчерпанные не трогаются), полный проход ставит
+     *      {@see Contract::IMAGE_FULL_PASS_EXHAUSTED_REPLAY_BUDGET} в apply(). Успешная переигровка
+     *      бюджет не тратит: ожил хост, и весь хвост докачивается за один проход.
      */
     private $imageExhaustedReplayBudget = 0;
+    /** @var int сколько неудачных переигровок исчерпанных строк ещё разрешено текущей фазе (товарной или категорийной) */
+    private $exhaustedFailuresLeft = 0;
     /** @var int Manifest-selected schema major, pinned once per apply call. */
     private $schemaMajor = 1;
 
@@ -5976,6 +5978,9 @@ class Applier
             $groupKey = $localId . "\0" . $productExternal;
             $byProduct[$groupKey][] = $imgRow;
             $externalOf[$groupKey] = $productExternal;
+            if ($this->isImageRetryExhausted($imgRow)) {
+                $groupMinExhausted[$groupKey] = min($groupMinExhausted[$groupKey] ?? PHP_INT_MAX, (int) $imgRow->attempts);
+            }
         }
 
         foreach ($byProduct as $groupKey => $rows) {
@@ -6093,28 +6098,36 @@ class Applier
         // участвовать в reconciliation coarse marker после resetForReapply().
         $byProduct = []; // "localId\0productExternal" => list<row>
         $externalOf = []; // pair key => productExternal
-        $exhaustedRows = []; // list<[attempts, id]> исчерпанные failed-строки для отбора по бюджету
+        $groupMinExhausted = []; // pair key => наименьший attempts среди исчерпанных строк группы
         foreach ($this->coresyncImagesEntity->find([]) as $imgRow) {
             $localId = (int) $imgRow->product_local_id;
             if ($localId <= 0) {
                 continue;
             }
-            if ($this->isImageRetryExhausted($imgRow)) {
-                $exhaustedRows[] = [(int) $imgRow->attempts, (int) $imgRow->id];
-            }
             $productExternal = (string) $imgRow->product_external_id;
             $groupKey = $localId . "\0" . $productExternal;
             $byProduct[$groupKey][] = $imgRow;
             $externalOf[$groupKey] = $productExternal;
+            if ($this->isImageRetryExhausted($imgRow)) {
+                $groupMinExhausted[$groupKey] = min($groupMinExhausted[$groupKey] ?? PHP_INT_MAX, (int) $imgRow->attempts);
+            }
         }
 
-        // Бюджет переигровки исчерпанных строк: первыми с наименьшим attempts (попытка растит attempts,
-        // поэтому очередь вращается между проходами). Остальные исчерпанные строки пропускаются.
-        sort($exhaustedRows);
-        $replayIds = [];
-        foreach (array_slice($exhaustedRows, 0, max(0, $this->imageExhaustedReplayBudget)) as $exhausted) {
-            $replayIds[$exhausted[1]] = true;
+        // Исчерпанные строки переигрываются в пределах бюджета неудач; чтобы очередь вращалась, группы с
+        // исчерпанными строками идут первыми, с наименьшим attempts вперёд. Остальные (pending и
+        // failed под капом) качаются все, их порядок не важен.
+        $order = [];
+        $position = 0;
+        foreach (array_keys($byProduct) as $groupKey) {
+            $order[] = [$groupMinExhausted[$groupKey] ?? PHP_INT_MAX, $position++, $groupKey];
         }
+        sort($order);
+        $ordered = [];
+        foreach ($order as $entry) {
+            $ordered[$entry[2]] = $byProduct[$entry[2]];
+        }
+        $byProduct = $ordered;
+        $this->exhaustedFailuresLeft = $this->imageExhaustedReplayBudget;
 
         foreach ($byProduct as $groupKey => $rows) {
             $localId = (int) $rows[0]->product_local_id;
@@ -6138,10 +6151,11 @@ class Applier
                     }
                     continue;
                 }
-                if ($this->isImageRetryExhausted($imgRow) && !isset($replayIds[(int) $imgRow->id])) {
-                    // Исчерпанную строку вне бюджета фаза не трогает вовсе: ни скачивания, ни попытки,
-                    // ни записи (coarse-маркер товара и main_image считаются как раньше). Пропуск виден
-                    // счётчиком отчёта: images_failed не прячет проблему.
+                if ($this->isImageRetryExhausted($imgRow) && $this->exhaustedFailuresLeft <= 0) {
+                    // Бюджет неудачных переигровок исчерпан (на тике он нулевой): исчерпанную строку фаза
+                    // не трогает вовсе: ни скачивания, ни попытки, ни записи (coarse-маркер товара и
+                    // main_image считаются как раньше). Пропуск виден счётчиком отчёта: images_failed не
+                    // прячет проблему.
                     $stats->imagesExhaustedSkipped++;
                     continue;
                 }
@@ -6371,6 +6385,9 @@ class Applier
             'error_code' => substr($errorCode, 0, 64),
         ]);
         $stats->imagesFailed++;
+        if ($this->isImageRetryExhausted($imgRow)) {
+            $this->exhaustedFailuresLeft--; // неудачная переигровка исчерпанной строки тратит бюджет
+        }
 
         return $updated;
     }
@@ -6480,20 +6497,34 @@ class Applier
         $pending = [];
         foreach ([Contract::IMAGE_STATE_PENDING, Contract::IMAGE_STATE_FAILED] as $state) {
             foreach ($this->coresyncCategoryImagesEntity->find(['state' => $state]) as $row) {
-                if ($this->isImageRetryExhausted($row)) {
-                    // Категорийная исчерпанная строка пропускается на обоих путях (бюджета нет): ни
-                    // скачивания, ни попытки, ни записи; пропуск виден счётчиком отчёта.
-                    $stats->categoryImagesExhaustedSkipped++;
-                    continue;
-                }
                 $pending[(int) $row->id] = $row;
             }
         }
-        $stats->categoryImagesPending += count($pending);
+        // Исчерпанные строки идут после остальных, с наименьшим attempts вперёд (очередь вращается);
+        // бюджет неудач тот же, что у товаров, но счётчик свой.
+        $order = [];
+        $position = 0;
+        foreach ($pending as $id => $row) {
+            $order[] = [$this->isImageRetryExhausted($row) ? (int) $row->attempts : -1, $position++, $id];
+        }
+        sort($order);
+        $sorted = [];
+        foreach ($order as $entry) {
+            $sorted[$entry[2]] = $pending[$entry[2]];
+        }
+        $pending = $sorted;
+        $this->exhaustedFailuresLeft = $this->imageExhaustedReplayBudget;
         foreach ($pending as $row) {
             if ($isCancelled()) {
                 return Contract::STATUS_CANCELLED;
             }
+            if ($this->isImageRetryExhausted($row) && $this->exhaustedFailuresLeft <= 0) {
+                // Бюджет неудач исчерпан (на тике нулевой): ни скачивания, ни попытки, ни записи;
+                // пропуск виден счётчиком отчёта.
+                $stats->categoryImagesExhaustedSkipped++;
+                continue;
+            }
+            $stats->categoryImagesPending++;
             if ($this->mediaPreview !== null) {
                 $descriptor = [
                     'url' => (string) $row->url, 'sha256' => (string) $row->sha256,
@@ -6554,6 +6585,9 @@ class Applier
     /** @param object $row */
     private function markCategoryImageFailed($row, string $code, ApplyStats $stats): void
     {
+        if ($this->isImageRetryExhausted($row)) {
+            $this->exhaustedFailuresLeft--; // неудачная переигровка исчерпанной строки тратит бюджет
+        }
         $this->coresyncCategoryImagesEntity->update((int) $row->id, [
             'state' => Contract::IMAGE_STATE_FAILED,
             'attempts' => (int) $row->attempts + 1,
