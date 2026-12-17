@@ -18,6 +18,7 @@ use Okay\Modules\Format\CoreSync\Frontend\CategoryFeaturePlatformAdapter;
 use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureSettingsExtender;
 use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Frontend\Okay452CategoryFeatureAdapter;
+use Okay\Modules\Format\CoreSync\Core\ChangeJournal;
 use Okay\Modules\Format\CoreSync\Core\StaffAccess;
 use Okay\Modules\Format\CoreSync\Core\StaffBlock;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
@@ -302,6 +303,10 @@ return [
         'class' => VariantInventoryStore::class,
         'arguments' => [new SR(Database::class), new SR(QueryFactory::class)],
     ],
+    ChangeJournal::class => [
+        'class' => ChangeJournal::class,
+        'arguments' => [new SR(Database::class), new SR(QueryFactory::class), new SR(Settings::class), new SR(LoggerInterface::class)],
+    ],
     StaffAccess::class => [
         'class' => StaffAccess::class,
         'arguments' => [new SR(EntityFactory::class), new SR(Managers::class)],
@@ -350,6 +355,7 @@ return [
             new SR(CategoryFeatureSettingsResolver::class),
             new SR(FilterSeoSiteReader::class),
             new SR(FeatureValueAliasMerger::class),
+            new SR(ChangeJournal::class),
         ],
     ],
     ArtifactDownloader::class => [
@@ -506,6 +512,7 @@ return [
             new SR(RetentionManager::class),
             new SR(ExchangeRetentionManager::class),
             new SR(SchemaMigrationCatalog::class),
+            new SR(ChangeJournal::class),
         ],
     ],
 ];

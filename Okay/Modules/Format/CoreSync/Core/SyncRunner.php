@@ -84,6 +84,8 @@ class SyncRunner
     /** @var ExchangeRetentionManager|null Verified exchange staging rotation under the same lock. */
     private $exchangeRetention;
     private $schemaMigrationCatalog;
+    /** @var ChangeJournal|null */
+    private $changeJournal;
 
     /** Пустая очередь картинок: категорийная на schema major 1 не существует и не читается. */
     const EMPTY_IMAGE_QUEUE = ['pending' => 0, 'failed_retryable' => 0, 'exhausted' => 0];
@@ -103,8 +105,10 @@ class SyncRunner
         ?SchemaUpgrader $schemaUpgrader = null,
         ?RetentionManager $retention = null,
         ?ExchangeRetentionManager $exchangeRetention = null,
-        ?SchemaMigrationCatalog $schemaMigrationCatalog = null
+        ?SchemaMigrationCatalog $schemaMigrationCatalog = null,
+        ?ChangeJournal $changeJournal = null
     ) {
+        $this->changeJournal = $changeJournal;
         $this->settings = $settings;
         $this->http = $http;
         $this->manifestValidator = $manifestValidator;
@@ -177,6 +181,7 @@ class SyncRunner
             $this->maybeCheckForUpdate();
             $this->maybeCleanupRetention();
             $this->maybeCleanupExchangeRetention();
+            $this->maybeCleanupChangeJournal();
         } catch (\Throwable $e) {
             $this->error('CoreSync: непойманная ошибка прогона: ' . $e->getMessage());
         } finally {
@@ -408,6 +413,16 @@ class SyncRunner
             $this->exchangeRetention->cleanupTick();
         } catch (\Throwable $e) {
             $this->warning('CoreSync exchange retention: cleanup refused safely');
+        }
+    }
+
+    private function maybeCleanupChangeJournal(): void
+    {
+        if ($this->changeJournal === null) { return; }
+        try {
+            $this->changeJournal->cleanup();
+        } catch (\Throwable $e) {
+            $this->warning('CoreSync: старые строки журнала изменений не удалены: ' . $e->getMessage());
         }
     }
 
@@ -879,6 +894,9 @@ class SyncRunner
         ]);
 
         $stats = new ApplyStats();
+        if ($this->changeJournal !== null) {
+            $this->changeJournal->begin((int) $jobId, $incoming);
+        }
         try {
             $result = $this->applier->apply(
                 $manifest,
@@ -912,6 +930,11 @@ class SyncRunner
             $this->error('CoreSync apply: непойманная ошибка применения: ' . $error);
 
             return;
+        } finally {
+            // Отменённый или упавший обмен тоже: уже применённое остаётся в журнале.
+            if ($this->changeJournal !== null) {
+                $this->changeJournal->finish();
+            }
         }
 
         if ($result === Contract::STATUS_CANCELLED) {

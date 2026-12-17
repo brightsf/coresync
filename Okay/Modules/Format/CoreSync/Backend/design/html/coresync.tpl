@@ -33,6 +33,7 @@
                     <a href="#coresync-sync-tab" class="heading_box tab_navigation_link">Синхронизация</a>
                     <a href="#coresync-settings-tab" class="heading_box tab_navigation_link">Настройки</a>
                     <a href="#coresync-service-tab" class="heading_box tab_navigation_link">Обслуживание</a>
+                    <a href="{url controller='Format.CoreSync.CoreSyncJournalAdmin' return=null}" class="heading_box" id="coresync-journal-link">Журнал изменений</a>
                 </div>
             </div>
             <div class="toggle_body_wrap on fn_card">
@@ -205,6 +206,17 @@
                     </label>
                 </div>
                 <details class="text-muted"><summary>Кто видит блок</summary>{$btr->format_coresync__staff_block_hint|escape}</details>
+            </div>
+            <div class="form-group">
+                <input type="hidden" name="settings[change_journal]" value="0">
+                <div class="okay_switch clearfix">
+                    <label class="switch_label" for="coresync_change_journal">{$btr->format_coresync__change_journal|escape}</label>
+                    <label class="switch switch-default">
+                        <input class="switch-input" type="checkbox" id="coresync_change_journal" name="settings[change_journal]" value="1" {if $coresync.change_journal}checked{/if}>
+                        <span class="switch-label"></span><span class="switch-handle"></span>
+                    </label>
+                </div>
+                <details class="text-muted"><summary>Что попадает в журнал</summary>{$btr->format_coresync__change_journal_hint|escape}</details>
             </div>
         </div>
         <div class="col-lg-4">

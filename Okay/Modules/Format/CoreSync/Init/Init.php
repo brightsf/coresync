@@ -2,6 +2,10 @@
 
 namespace Okay\Modules\Format\CoreSync\Init;
 
+use Okay\Modules\Format\CoreSync\Core\StaffAccess;
+use Okay\Modules\Format\CoreSync\Core\ChangeJournal;
+use Okay\Core\Modules\Module;
+use Okay\Core\Managers;
 use Okay\Admin\Helpers\BackendCategoriesHelper;
 use Okay\Core\Config;
 use Okay\Core\Database;
@@ -108,6 +112,7 @@ class Init extends AbstractInit
         $this->update_1_8_3();
         $this->update_1_9_3();
         $this->installCategoryFeatureSettings();
+        $this->update_1_13_0();
 
         // Миграционный досев variant-строк карты по существующим товарам (M2→M3, §0.1). No-op на свежей.
         /** @var EntityFactory $entityFactory */
@@ -570,6 +575,22 @@ class Init extends AbstractInit
         $migration->addIndexIfMissing(self::IMAGES_TABLE, 'image_id_lookup', ['image_id']);
     }
 
+    /** Таблица журнала изменений. Строки пишутся только при включённой настройке. */
+    public function update_1_13_0(): void
+    {
+        $this->installSchemaMigration()->execute(
+            'CREATE TABLE IF NOT EXISTS ' . ChangeJournal::TABLE . ' ('
+            . 'id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, job_id INT UNSIGNED NOT NULL, '
+            . 'snapshot_version BIGINT UNSIGNED NOT NULL, created DATETIME NOT NULL, '
+            . 'product_id INT UNSIGNED NOT NULL DEFAULT 0, variant_id INT UNSIGNED NOT NULL DEFAULT 0, '
+            . 'sku VARCHAR(255) NULL, kind VARCHAR(24) NOT NULL, old_value VARCHAR(255) NULL, new_value VARCHAR(255) NULL, '
+            . 'supplier VARCHAR(255) NULL, warehouse VARCHAR(255) NULL, '
+            . 'PRIMARY KEY (id), KEY created_lookup (created), KEY product_lookup (product_id, id)'
+            . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+        );
+        $this->installSettings()->set(ChangeJournal::READY, '1');
+    }
+
     public function installCategoryFeatureSettings(): void
     {
         $this->installSchemaMigration()->execute(
@@ -585,6 +606,7 @@ class Init extends AbstractInit
         $this->registerDictionaryIdentityFields();
         $this->registerBackendController('CoreSyncAdmin');
         $this->addBackendControllerPermission('CoreSyncAdmin', self::PERMISSION);
+        $this->registerJournalPage();
         $this->addBackendBlock('product_variant', 'variant_inventory.tpl',
             static function (VariantInventoryStore $store, Design $design, Settings $settings): void {
                 $design->assign('coresync_variant_inventory_groups', []);
@@ -620,6 +642,7 @@ class Init extends AbstractInit
 
         $this->extendBackendMenu('left_catalog', [
             'format_coresync__left_catalog__title' => ['CoreSyncAdmin'],
+            'format_coresync__left_catalog__journal' => ['CoreSyncJournalAdmin'],
         ]);
 
         // Крон: свежесть «часы» (каждые 30 минут), без наложений. Замок планировщика уникален для
@@ -654,6 +677,20 @@ class Init extends AbstractInit
         };
         $this->addFrontBlock(self::FRONT_DOCUMENTS_BLOCK, self::FRONT_DOCUMENTS_TEMPLATE, $callback);
         $this->addBackendBlock(self::BACKEND_DOCUMENTS_BLOCK, self::BACKEND_DOCUMENTS_TEMPLATE, $callback);
+    }
+
+    /**
+     * Журнал изменений: отдельная страница, право как у товаров. addBackendControllerPermission() не
+     * подходит: он внёс бы право "products" ещё и в список прав модулей, и у менеджера оно было бы дважды.
+     */
+    private function registerJournalPage(): void
+    {
+        $this->registerBackendController('CoreSyncJournalAdmin');
+        $locator = ServiceLocator::getInstance();
+        $locator->getService(Managers::class)->addModuleControllerPermission(
+            $locator->getService(Module::class)->getBackendControllerName('Format', 'CoreSync', 'CoreSyncJournalAdmin'),
+            StaffAccess::PERMISSION
+        );
     }
 
     private function registerVariantIdentifiers(): void
