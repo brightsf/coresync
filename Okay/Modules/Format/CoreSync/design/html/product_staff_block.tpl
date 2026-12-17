@@ -11,11 +11,12 @@
 .coresync-staff__row { padding: 8px 0; border-top: 1px solid #e8ebef; }
 .coresync-staff__supplier + .coresync-staff__row { border-top: 0; }
 .coresync-staff__wh { margin: 0 0 4px; overflow-wrap: anywhere; }
-.coresync-staff__facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 4px 16px; margin: 0; }
+.coresync-staff__facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 4px 16px; margin: 0; }
 .coresync-staff__fact { min-width: 0; margin: 0; }
 .coresync-staff__label { display: block; margin: 0; font-size: 12px; color: #5b6673; }
 .coresync-staff__value { display: block; margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .coresync-staff__value--main { font-size: 18px; font-weight: 600; }
+.coresync-staff time { white-space: nowrap; }
 .coresync-staff a { color: #245995; text-decoration: underline; }
 </style>{/literal}
 <div class="coresync-staff" data-coresync-staff>
@@ -41,7 +42,7 @@
                                 <div class="coresync-staff__fact"><dt class="coresync-staff__label">Количество</dt><dd class="coresync-staff__value coresync-staff__qty">{if $row.quantity_label !== null}{$row.quantity_label|escape}{else}—{/if}</dd></div>
                                 <div class="coresync-staff__fact"><dt class="coresync-staff__label">Закупка</dt><dd class="coresync-staff__value">{if $row.purchase_label !== null}{$row.purchase_label|escape}{else}—{/if}</dd></div>
                                 <div class="coresync-staff__fact"><dt class="coresync-staff__label">Обновлено</dt><dd class="coresync-staff__value">{if $row.observed_label !== null}<time datetime="{$row.observed_at|escape}">{$row.observed_label|escape}</time>{else}—{/if}</dd></div>
-                                <div class="coresync-staff__fact"><dt class="coresync-staff__label">Страница поставщика</dt><dd class="coresync-staff__value">{if $row.offer_url}<a href="{$row.offer_url|escape}" target="_blank" rel="noopener noreferrer nofollow">Открыть</a>{else}—{/if}</dd></div>
+                                <div class="coresync-staff__fact"><dt class="coresync-staff__label">У поставщика</dt><dd class="coresync-staff__value">{if $row.offer_url}<a href="{$row.offer_url|escape}" target="_blank" rel="noopener noreferrer nofollow">Открыть</a>{else}—{/if}</dd></div>
                             </dl>
                         </div>
                     {/foreach}
