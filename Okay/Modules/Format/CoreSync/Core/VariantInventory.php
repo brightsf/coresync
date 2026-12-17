@@ -212,6 +212,8 @@ final class VariantInventory
         foreach ($groups as &$group) {
             foreach ($group['rows'] as &$row) {
                 $row['observed_label'] = $row['observed_label'] === null ? null : $row['observed_label'] . ' UTC';
+                $row['purchase_label'] = is_array($row['purchase'])
+                    ? self::moneyLabel($row['purchase']['amount'], $row['purchase']['currency']) : null;
                 $row['quantity_label'] = $row['quantity'] === null ? null : (string) $row['quantity'];
                 $row['offer_url'] = is_string($row['offer_url']) && preg_match('~^https?://~i', $row['offer_url'])
                     ? $row['offer_url'] : null;
@@ -222,12 +224,22 @@ final class VariantInventory
 
         return [
             'mrc' => [
-                'amount' => $mrc === null ? null : $mrc['amount'] . ' ' . $mrc['currency'],
+                'amount' => $mrc === null ? null : self::moneyLabel($mrc['amount'], $mrc['currency']),
                 'source' => $mrc['source'] ?? null,
                 'calculated_at' => $mrc === null || $mrc['calculated_at'] === null ? null
                     : (new \DateTimeImmutable($mrc['calculated_at']))->format('d.m.Y H:i') . ' UTC',
             ],
             'groups' => $groups,
         ];
+    }
+
+    /** "486000.00" RUB reads as "486 000 ₽"; kopecks stay when they are not zero. String only, never a float. */
+    private static function moneyLabel(string $amount, string $currency): string
+    {
+        [$whole, $fraction] = explode('.', $amount, 2) + [1 => ''];
+        $whole = preg_replace('/\\B(?=(?:\\d{3})+$)/', "\u{00A0}", $whole);
+        $fraction = rtrim($fraction, '0') === '' ? '' : ',' . str_pad($fraction, 2, '0');
+
+        return $whole . $fraction . "\u{00A0}" . ($currency === 'RUB' ? '₽' : $currency);
     }
 }

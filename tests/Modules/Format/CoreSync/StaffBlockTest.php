@@ -135,7 +135,7 @@ final class StaffBlockTest extends TestCase
 
         self::assertCount(1, $this->queries, 'one query per product');
         self::assertSame([11, 12, 13], array_keys($views));
-        self::assertSame('1990.00 RUB', $views[11]['mrc']['amount']);
+        self::assertSame("1\u{00A0}990\u{00A0}₽", $views[11]['mrc']['amount']);
         self::assertNull($views[12], 'a record without rows and MRC means no data');
         self::assertNull($views[13], 'no record means no data');
     }
@@ -151,7 +151,7 @@ final class StaffBlockTest extends TestCase
 
         [$zero, $none] = $view['groups'][0]['rows'];
         self::assertSame('0', $zero['quantity_label']);
-        self::assertSame('0.00 RUB', $zero['purchase_label']);
+        self::assertSame("0\u{00A0}₽", $zero['purchase_label']);
         self::assertSame('0', $zero['supplier_sku']);
         self::assertNull($none['quantity_label']);
         self::assertNull($none['purchase_label']);
@@ -168,7 +168,7 @@ final class StaffBlockTest extends TestCase
 
         self::assertSame($adminLabel . ' UTC', $view['groups'][0]['rows'][0]['observed_label']);
         self::assertSame('16.12.2026 04:05 UTC', $view['groups'][0]['rows'][0]['observed_label']);
-        self::assertSame(['amount' => '1990.00 RUB', 'source' => 'technosouz.ru', 'calculated_at' => '16.12.2026 04:05 UTC'], $view['mrc']);
+        self::assertSame(['amount' => "1\u{00A0}990\u{00A0}₽", 'source' => 'technosouz.ru', 'calculated_at' => '16.12.2026 04:05 UTC'], $view['mrc']);
     }
 
     public function testViewGroupsRowsBySupplierInOrderOfAppearance(): void
@@ -206,7 +206,7 @@ final class StaffBlockTest extends TestCase
     {
         $view = VariantInventory::staffView(['rows' => [], 'mrc' => ['amount' => '10.50', 'currency' => 'RUB', 'source' => null, 'calculated_at' => null]]);
 
-        self::assertSame(['amount' => '10.50 RUB', 'source' => null, 'calculated_at' => null], $view['mrc']);
+        self::assertSame(['amount' => "10,50\u{00A0}₽", 'source' => null, 'calculated_at' => null], $view['mrc']);
         self::assertSame([], $view['groups']);
     }
 
@@ -221,7 +221,7 @@ final class StaffBlockTest extends TestCase
         self::assertMatchesRegularExpression('~data-coresync-staff-variant="12"[^>]*>~', $html);
         self::assertMatchesRegularExpression('~data-coresync-staff-variant="11"[^>]*hidden[^>]*>|hidden[^>]*data-coresync-staff-variant="11"~', $html);
         self::assertStringNotContainsString('data-coresync-staff-variant="12" hidden', $html);
-        self::assertStringContainsString('1990.00 RUB', $html);
+        self::assertStringContainsString("1\u{00A0}990\u{00A0}₽", $html);
         self::assertStringContainsString('technosouz.ru', $html);
         self::assertStringContainsString('16.12.2026 04:05 UTC', $html);
         self::assertStringContainsString('Данных из b2bCRM нет', $html);
@@ -405,5 +405,20 @@ final class StaffBlockTest extends TestCase
     private function moduleDir(): string
     {
         return dirname(__DIR__, 4) . '/Okay/Modules/Format/CoreSync';
+    }
+
+    /** @dataProvider moneyLabels */
+    public function testMoneyIsReadableAndExact(string $amount, string $currency, string $expected): void
+    {
+        $view = VariantInventory::staffView(['rows' => [], 'mrc' => ['amount' => $amount, 'currency' => $currency, 'source' => null, 'calculated_at' => null]]);
+        self::assertSame(str_replace('_', "\u{00A0}", $expected), $view['mrc']['amount']);
+    }
+
+    public static function moneyLabels(): array
+    {
+        return [
+            ['486000.00', 'RUB', '486_000_₽'], ['1234567.5', 'RUB', '1_234_567,50_₽'], ['999', 'RUB', '999_₽'],
+            ['35504.10', 'RUB', '35_504,10_₽'], ['1.12345', 'USD', '1,12345_USD'], ['12345678901234567890.01', 'RUB', '12_345_678_901_234_567_890,01_₽'],
+        ];
     }
 }
