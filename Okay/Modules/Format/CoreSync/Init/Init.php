@@ -38,6 +38,7 @@ use Okay\Modules\Format\CoreSync\Core\Update\SchemaMigration;
 use Okay\Modules\Format\CoreSync\Core\Update\SchemaUpgrader;
 use Okay\Modules\Format\CoreSync\Extenders\OrdersHelperExtender;
 use Okay\Modules\Format\CoreSync\Extenders\ProductDocumentsDesignExtender;
+use Okay\Modules\Format\CoreSync\Extenders\StaffListExtender;
 use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersKeywordFilter;
 use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
 
@@ -613,6 +614,8 @@ class Init extends AbstractInit
 
         $this->registerProductDocumentBlocks();
         $this->registerVariantIdentifiers();
+        // МРЦ в списках товаров для сотрудника: настройка и право проверяются внутри.
+        $this->registerChainExtension([ProductsHelper::class, 'getList'], [StaffListExtender::class, 'getList']);
         $this->registerCategoryFeatureSettings();
 
         $this->extendBackendMenu('left_catalog', [

@@ -142,33 +142,124 @@ final class StaffBlockTest extends TestCase
 
     // ---- модель вида ----
 
-    public function testViewKeepsRealZeroAndShowsMissingValuesAsNull(): void
+    public function testViewKeepsZeroQuantityAndTreatsZeroPurchaseAsNoPrice(): void
     {
-        $view = VariantInventory::staffView(['rows' => [
-            $this->row(['key' => 'a', 'quantity' => 0, 'purchase' => ['amount' => '0.00', 'currency' => 'RUB'], 'supplier_sku' => '0']),
-            $this->row(['key' => 'b', 'quantity' => null, 'purchase' => null, 'supplier_sku' => null, 'observed_at' => null, 'offer_url' => null, 'warehouse' => null]),
-        ], 'mrc' => null]);
-
-        [$zero, $none] = $view['groups'][0]['rows'];
-        self::assertSame('0', $zero['quantity_label']);
-        self::assertSame("0\u{00A0}₽", $zero['purchase_label']);
-        self::assertSame('0', $zero['supplier_sku']);
-        self::assertNull($none['quantity_label']);
-        self::assertNull($none['purchase_label']);
-        self::assertNull($none['supplier_sku']);
-        self::assertNull($none['observed_label']);
-        self::assertSame('По поставщику', $none['warehouse_label'], 'same wording as the admin card');
-        self::assertSame(['amount' => null, 'source' => null, 'calculated_at' => null], $view['mrc']);
+        $rows = $this->staffRows([
+            ['key' => 'a', 'quantity' => 0, 'purchase' => ['amount' => '0.00', 'currency' => 'RUB'], 'supplier_sku' => '0'],
+            ['key' => 'b', 'quantity' => null, 'purchase' => null, 'supplier_sku' => 'S', 'observed_at' => null, 'offer_url' => null],
+        ]);
+        self::assertSame('0', $rows[0]['quantity_label']);
+        self::assertNull($rows[0]['purchase_label'], 'zero purchase is no price');
+        self::assertSame('0', $rows[0]['supplier_sku']);
+        self::assertNull($rows[1]['quantity_label']);
+        self::assertNull($rows[1]['purchase_label']);
+        self::assertNull($rows[1]['observed_label']);
     }
 
-    public function testViewLabelsDatesLikeTheAdminCardPlusTimezone(): void
+    public function testWarehouseLabelOnlyWhenItTellsSomething(): void
     {
-        $view = VariantInventory::staffView(['rows' => [$this->row()], 'mrc' => self::MRC]);
-        $adminLabel = VariantInventory::displayGroups([$this->row()])[0]['rows'][0]['observed_label'];
+        self::assertNull($this->staffRows([['key' => 'a', 'warehouse' => null]])[0]['warehouse_label']);
+        $mixed = $this->staffRows([['key' => 'a', 'warehouse' => 'Москва'], ['key' => 'b', 'warehouse' => null]]);
+        self::assertSame(['Москва', 'Склад не указан'], array_column($mixed, 'warehouse_label'));
+        $none = $this->staffRows([['key' => 'a', 'warehouse' => null], ['key' => 'b', 'warehouse' => null, 'supplier_sku' => 'OTHER']]);
+        self::assertSame([null, null], array_column($none, 'warehouse_label'));
+    }
 
-        self::assertSame($adminLabel . ' UTC', $view['groups'][0]['rows'][0]['observed_label']);
-        self::assertSame('16.12.2026 04:05 UTC', $view['groups'][0]['rows'][0]['observed_label']);
-        self::assertSame(['amount' => "1\u{00A0}990\u{00A0}₽", 'source' => 'technosouz.ru', 'calculated_at' => '16.12.2026 04:05 UTC'], $view['mrc']);
+    public function testEmptyRowsAreHiddenAndASupplierOfEmptyRowsKeepsNone(): void
+    {
+        $empty = ['quantity' => null, 'purchase' => null, 'supplier_sku' => null, 'observed_at' => null, 'offer_url' => null, 'warehouse' => null];
+        $rows = $this->staffRows([['key' => 'a', 'warehouse' => 'Москва'], ['key' => 'b'] + $empty]);
+        self::assertCount(1, $rows);
+        self::assertSame('Москва', $rows[0]['warehouse_label']);
+        self::assertSame([], $this->staffRows([['key' => 'b'] + $empty]));
+        self::assertSame([], $this->staffRows([['key' => 'b', 'purchase' => ['amount' => '0', 'currency' => 'RUB']] + $empty]));
+    }
+
+    public function testDuplicateOffersCollapseToTheFreshestAndDifferentOnesStay(): void
+    {
+        $same = ['warehouse' => null, 'quantity' => 0, 'purchase' => null, 'supplier_sku' => 'BTD red'];
+        $rows = $this->staffRows([
+            ['key' => 'a', 'observed_at' => '2026-12-16T10:00:00Z', 'offer_url' => 'https://shop.example/blue'] + $same,
+            ['key' => 'b', 'observed_at' => '2026-12-17T10:00:00Z', 'offer_url' => 'https://shop.example/red'] + $same,
+            ['key' => 'c', 'observed_at' => null] + $same,
+            ['key' => 'd', 'quantity' => 3] + $same,
+            ['key' => 'e', 'supplier_sku' => 'BTD blue'] + $same,
+            ['key' => 'f', 'purchase' => ['amount' => '5.00', 'currency' => 'RUB']] + $same,
+            ['key' => 'g', 'warehouse' => 'Москва'] + $same,
+        ]);
+        self::assertSame(['b', 'd', 'e', 'f', 'g'], array_column($rows, 'key'));
+    }
+
+    public function testViewDatesAreMoscowTimeWithoutAZoneLabel(): void
+    {
+        $view = VariantInventory::staffView(['rows' => [$this->row(['observed_at' => '2026-12-16T22:30:00Z'])], 'mrc' => self::MRC]);
+        self::assertSame('17.12.2026 01:30', $view['groups'][0]['rows'][0]['observed_label']);
+        self::assertSame('16.12.2026 07:05', $view['mrc']['calculated_at']);
+        self::assertSame('16.12.2026 22:30', VariantInventory::displayGroups([$this->row(['observed_at' => '2026-12-16T22:30:00Z'])])[0]['rows'][0]['observed_label'], 'admin card is not changed');
+    }
+
+    public function testTemplatePrintsOneDashForASupplierWithoutRows(): void
+    {
+        $payload = ['selected' => 11, 'many' => false, 'variants' => [['id' => 11, 'label' => 'x', 'view' => VariantInventory::staffView(['rows' => [
+            $this->row(['source' => 'empty.ru', 'quantity' => null, 'purchase' => null, 'supplier_sku' => null, 'observed_at' => null, 'offer_url' => null, 'warehouse' => null]),
+        ], 'mrc' => self::MRC])]]];
+        $html = $this->render($payload);
+        self::assertStringContainsString('empty.ru', $html);
+        self::assertSame(1, substr_count($html, '—'));
+        self::assertStringNotContainsString('Артикул', $html);
+        self::assertStringNotContainsString('UTC', $html);
+    }
+
+    public function testImpossibleDateIsADashNotAnError(): void
+    {
+        self::assertNull($this->staffRows([['key' => 'a', 'observed_at' => '2026-13-40T25:61:61Z']])[0]['observed_label']);
+    }
+
+    public function testScriptIgnoresVariantsOfOtherProductCards(): void
+    {
+        $html = $this->render($this->payload());
+        self::assertMatchesRegularExpression('~function show\(id\) \{[^}]*if \(!document\.querySelector\([^;]*\{ return; \}~s', $html);
+    }
+
+    private function staffRows(array $overrides): array
+    {
+        $rows = array_map(function (array $o): array { return $this->row($o); }, $overrides);
+        return VariantInventory::staffView(['rows' => $rows, 'mrc' => self::MRC])['groups'][0]['rows'];
+    }
+
+    // ---- МРЦ в списках товаров ----
+
+    public function testListGetsMrcOnlyForStaffAndInOneQuery(): void
+    {
+        $this->seed(11, [$this->row()], self::MRC);
+        $this->seed(12, [$this->row()], null);
+        $products = static function (): array {
+            return [1 => (object) ['id' => 1, 'variant' => (object) ['id' => 11]], 2 => (object) ['id' => 2, 'variant' => (object) ['id' => 12]],
+                3 => (object) ['id' => 3, 'variant' => false], 4 => (object) ['id' => 4]];
+        };
+        $on = [Contract::SETTINGS_STAFF_BLOCK_FIELD => 1];
+        $list = (new \Okay\Modules\Format\CoreSync\Extenders\StaffListExtender($this->block($on)))->attach($products(), 'staff');
+        self::assertCount(1, $this->queries);
+        self::assertSame("technosouz.ru (МРЦ): 1\u{00A0}990\u{00A0}₽", $list[1]->coresync_staff_mrc);
+        foreach ([2, 3, 4] as $id) {
+            self::assertFalse(isset($list[$id]->coresync_staff_mrc));
+        }
+
+        $this->queries = [];
+        foreach ([[$on, null], [$on, 'nopr'], [$on, 'gone'], [$on, 'blank'], [[], 'staff']] as [$config, $session]) {
+            $extender = new \Okay\Modules\Format\CoreSync\Extenders\StaffListExtender($this->block($config));
+            self::assertEquals($products(), $extender->attach($products(), $session));
+        }
+        self::assertSame([], $this->queries);
+        self::assertSame([], (new \Okay\Modules\Format\CoreSync\Extenders\StaffListExtender($this->block($on)))->attach([], 'staff'));
+    }
+
+    public function testListMrcWithoutSource(): void
+    {
+        $this->seed(11, [], ['source' => null] + self::MRC);
+        $extender = new \Okay\Modules\Format\CoreSync\Extenders\StaffListExtender($this->block([Contract::SETTINGS_STAFF_BLOCK_FIELD => 1]));
+        $list = $extender->attach([(object) ['variant' => (object) ['id' => 11]]], 'staff');
+        self::assertSame("МРЦ: 1\u{00A0}990\u{00A0}₽", $list[0]->coresync_staff_mrc);
     }
 
     public function testViewGroupsRowsBySupplierInOrderOfAppearance(): void
@@ -176,7 +267,7 @@ final class StaffBlockTest extends TestCase
         $view = VariantInventory::staffView(['rows' => [
             $this->row(['key' => 'a', 'source' => 'one.ru']),
             $this->row(['key' => 'b', 'source' => 'two.ru']),
-            $this->row(['key' => 'c', 'source' => 'one.ru']),
+            $this->row(['key' => 'c', 'source' => 'one.ru', 'supplier_sku' => 'TS-2']),
         ], 'mrc' => null]);
 
         self::assertSame(['one.ru', 'two.ru'], array_column($view['groups'], 'source'));
@@ -187,7 +278,7 @@ final class StaffBlockTest extends TestCase
     {
         $view = VariantInventory::staffView(['rows' => [
             $this->row(['key' => 'a', 'offer_url' => 'https://shop.example/p?id=1']),
-            $this->row(['key' => 'b', 'offer_url' => 'javascript:alert(1)']),
+            $this->row(['key' => 'b', 'offer_url' => 'javascript:alert(1)', 'supplier_sku' => 'TS-2']),
         ], 'mrc' => null]);
 
         self::assertSame('https://shop.example/p?id=1', $view['groups'][0]['rows'][0]['offer_url']);
@@ -217,13 +308,13 @@ final class StaffBlockTest extends TestCase
         $html = $this->render($this->payload());
 
         self::assertStringContainsString('coresync-staff', $html);
-        self::assertSame(2, substr_count($html, 'data-coresync-staff-variant='));
+        self::assertSame(2, preg_match_all('~<div[^>]+data-coresync-staff-variant="~', $html));
         self::assertMatchesRegularExpression('~data-coresync-staff-variant="12"[^>]*>~', $html);
         self::assertMatchesRegularExpression('~data-coresync-staff-variant="11"[^>]*hidden[^>]*>|hidden[^>]*data-coresync-staff-variant="11"~', $html);
         self::assertStringNotContainsString('data-coresync-staff-variant="12" hidden', $html);
         self::assertStringContainsString("1\u{00A0}990\u{00A0}₽", $html);
         self::assertStringContainsString('technosouz.ru', $html);
-        self::assertStringContainsString('16.12.2026 04:05 UTC', $html);
+        self::assertStringContainsString('16.12.2026 07:05', $html);
         self::assertStringContainsString('Данных из b2bCRM нет', $html);
         self::assertStringContainsString('&lt;i&gt;', $html);
         self::assertStringNotContainsString('<i>', $html);
@@ -296,7 +387,7 @@ final class StaffBlockTest extends TestCase
     {
         $full = VariantInventory::staffView(['rows' => [
             $this->row(['key' => 'a', 'quantity' => 0, 'offer_url' => 'https://shop.example/p?id=1', 'source' => 'Sup <i>one</i>']),
-            $this->row(['key' => 'b', 'quantity' => null, 'purchase' => null, 'supplier_sku' => null, 'observed_at' => null, 'warehouse' => null]),
+            $this->row(['key' => 'b', 'quantity' => null, 'purchase' => null, 'observed_at' => null, 'warehouse' => null]),
         ], 'mrc' => self::MRC]);
 
         return [

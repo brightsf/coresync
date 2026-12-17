@@ -22,6 +22,7 @@ use Okay\Modules\Format\CoreSync\Core\StaffAccess;
 use Okay\Modules\Format\CoreSync\Core\StaffBlock;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
+use Okay\Modules\Format\CoreSync\Extenders\StaffListExtender;
 use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLinkAdoptionTransaction;
 use Okay\Modules\Format\CoreSync\Core\Apply\FeatureValueAliasMerger;
@@ -308,6 +309,10 @@ return [
     StaffBlock::class => [
         'class' => StaffBlock::class,
         'arguments' => [new SR(Settings::class), new SR(VariantInventoryStore::class), new SR(StaffAccess::class)],
+    ],
+    StaffListExtender::class => [
+        'class' => StaffListExtender::class,
+        'arguments' => [new SR(StaffBlock::class)],
     ],
     VariantIdentifiersStore::class => [
         'class' => VariantIdentifiersStore::class,

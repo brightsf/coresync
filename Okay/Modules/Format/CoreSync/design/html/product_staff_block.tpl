@@ -34,11 +34,12 @@
                 </dl>
                 {foreach $item.view.groups as $group}
                     <p class="coresync-staff__supplier">{$group.source|escape}</p>
+                    {if !$group.rows}<p class="coresync-staff__empty">—</p>{/if}
                     {foreach $group.rows as $row}
                         <div class="coresync-staff__row">
-                            <p class="coresync-staff__wh">{$row.warehouse_label|escape}</p>
+                            {if $row.warehouse_label !== null}<p class="coresync-staff__wh">{$row.warehouse_label|escape}</p>{/if}
                             <dl class="coresync-staff__facts">
-                                <div class="coresync-staff__fact"><dt class="coresync-staff__label">Артикул</dt><dd class="coresync-staff__value">{if $row.supplier_sku !== null && $row.supplier_sku !== ''}{$row.supplier_sku|escape}{else}—{/if}</dd></div>
+                                <div class="coresync-staff__fact"><dt class="coresync-staff__label">Артикул</dt><dd class="coresync-staff__value">{if $row.supplier_sku !== null}{$row.supplier_sku|escape}{else}—{/if}</dd></div>
                                 <div class="coresync-staff__fact"><dt class="coresync-staff__label">Количество</dt><dd class="coresync-staff__value coresync-staff__qty">{if $row.quantity_label !== null}{$row.quantity_label|escape}{else}—{/if}</dd></div>
                                 <div class="coresync-staff__fact"><dt class="coresync-staff__label">Закупка</dt><dd class="coresync-staff__value">{if $row.purchase_label !== null}{$row.purchase_label|escape}{else}—{/if}</dd></div>
                                 <div class="coresync-staff__fact"><dt class="coresync-staff__label">Обновлено</dt><dd class="coresync-staff__value">{if $row.observed_label !== null}<time datetime="{$row.observed_at|escape}">{$row.observed_label|escape}</time>{else}—{/if}</dd></div>
@@ -54,6 +55,8 @@
 {literal}<script>
 (function () {
     function show(id) {
+        // Cards of other products on the page use the same .fn_variant: their variants are not in the block.
+        if (!document.querySelector('[data-coresync-staff-variant="' + parseInt(id, 10) + '"]')) { return; }
         var parts = document.querySelectorAll('[data-coresync-staff-variant]');
         for (var i = 0; i < parts.length; i++) {
             parts[i].hidden = parts[i].getAttribute('data-coresync-staff-variant') !== String(id);

@@ -1,0 +1,1 @@
+{if !empty($product->coresync_staff_mrc)}<div class="coresync-staff-mrc" style="font-size:12px;font-weight:600;line-height:1.4;overflow-wrap:anywhere">{$product->coresync_staff_mrc|escape}</div>{/if}

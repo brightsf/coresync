@@ -29,6 +29,15 @@
             "appendAfter": "product_staff_block.tpl"
           }
         ]
+      },
+      {
+        "file": "product_list.tpl",
+        "changes": [
+          {
+            "find": "{if $product->annotation",
+            "appendBefore": "product_list_staff_mrc.tpl"
+          }
+        ]
       }
     ]
   }

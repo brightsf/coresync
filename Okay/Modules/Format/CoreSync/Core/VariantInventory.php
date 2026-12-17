@@ -177,7 +177,7 @@ final class VariantInventory
         foreach ($rows as $row) {
             $row += ['supplier_sku' => null, 'offer_url' => null, 'purchase' => null];
             $row['warehouse_label'] = $row['warehouse'] ?? 'По поставщику';
-            $row['observed_label'] = $row['observed_at'] === null
+            $row['observed_label'] = !self::isUtcMoment($row['observed_at'])
                 ? null : (new \DateTimeImmutable($row['observed_at']))->format('d.m.Y H:i');
             $row['purchase_label'] = is_array($row['purchase'])
                 ? $row['purchase']['amount'] . ' ' . $row['purchase']['currency'] : null;
@@ -194,8 +194,9 @@ final class VariantInventory
 
     /**
      * View model of the storefront staff block for one variant. Null means no data at all (no record,
-     * or a record without rows and MRC). A missing value is null, a real zero stays "0": the template
-     * prints a dash only for null. Dates are labelled like the admin card plus the time zone.
+     * or a record without rows and MRC). The template prints a dash for null; zero quantity stays "0",
+     * zero purchase is a missing price. Rows without a single value and repeated offers are not shown.
+     * Dates are Moscow time: the block is read by the shop staff. The admin card keeps its own labels.
      *
      * @param array{rows: array<int, array>, mrc: array|null}|null $block entry of VariantInventoryStore::blocksForVariants()
      * @return array{mrc: array{amount:?string, source:?string, calculated_at:?string}, groups: array<int, array{source:string, rows:array<int, array>}>}|null
@@ -210,15 +211,7 @@ final class VariantInventory
 
         $groups = self::displayGroups($rows);
         foreach ($groups as &$group) {
-            foreach ($group['rows'] as &$row) {
-                $row['observed_label'] = $row['observed_label'] === null ? null : $row['observed_label'] . ' UTC';
-                $row['purchase_label'] = is_array($row['purchase'])
-                    ? self::moneyLabel($row['purchase']['amount'], $row['purchase']['currency']) : null;
-                $row['quantity_label'] = $row['quantity'] === null ? null : (string) $row['quantity'];
-                $row['offer_url'] = is_string($row['offer_url']) && preg_match('~^https?://~i', $row['offer_url'])
-                    ? $row['offer_url'] : null;
-            }
-            unset($row);
+            $group['rows'] = self::staffRows($group['rows']);
         }
         unset($group);
 
@@ -226,11 +219,61 @@ final class VariantInventory
             'mrc' => [
                 'amount' => $mrc === null ? null : self::moneyLabel($mrc['amount'], $mrc['currency']),
                 'source' => $mrc['source'] ?? null,
-                'calculated_at' => $mrc === null || $mrc['calculated_at'] === null ? null
-                    : (new \DateTimeImmutable($mrc['calculated_at']))->format('d.m.Y H:i') . ' UTC',
+                'calculated_at' => self::moscowLabel($mrc['calculated_at'] ?? null),
             ],
             'groups' => $groups,
         ];
+    }
+
+    /** One line for a product list, for example "Supplier (МРЦ): 1 990 ₽"; null without MRC. */
+    public static function staffMrcLabel(?array $block): ?string
+    {
+        $mrc = self::mrc(['mrc' => $block['mrc'] ?? null]);
+
+        return $mrc === null ? null : ($mrc['source'] === null ? 'МРЦ' : $mrc['source'] . ' (МРЦ)')
+            . ': ' . self::moneyLabel($mrc['amount'], $mrc['currency']);
+    }
+
+    /** @param array<int, array> $rows rows of one supplier from displayGroups() */
+    private static function staffRows(array $rows): array
+    {
+        $result = [];
+        $hasWarehouse = false;
+        foreach ($rows as $row) {
+            $row['supplier_sku'] = $row['supplier_sku'] === '' ? null : $row['supplier_sku'];
+            if (is_array($row['purchase']) && trim($row['purchase']['amount'], '0.') === '') {
+                $row['purchase'] = null;
+            }
+            $row['offer_url'] = is_string($row['offer_url']) && preg_match('~^https?://~i', $row['offer_url'])
+                ? $row['offer_url'] : null;
+            if ($row['supplier_sku'] === null && $row['quantity'] === null && $row['purchase'] === null
+                && $row['observed_at'] === null && $row['offer_url'] === null) {
+                continue;
+            }
+            $row['purchase_label'] = $row['purchase'] === null
+                ? null : self::moneyLabel($row['purchase']['amount'], $row['purchase']['currency']);
+            $row['quantity_label'] = $row['quantity'] === null ? null : (string) $row['quantity'];
+            $row['observed_label'] = self::moscowLabel($row['observed_at']);
+            $hasWarehouse = $hasWarehouse || $row['warehouse'] !== null;
+
+            // Two supplier pages may carry one article with the same values: the freshest is shown.
+            $same = json_encode([$row['warehouse'], $row['supplier_sku'], $row['quantity'], $row['purchase_label']]);
+            if (!isset($result[$same]) || (string) $row['observed_at'] > (string) $result[$same]['observed_at']) {
+                $result[$same] = $row;
+            }
+        }
+        foreach ($result as &$row) {
+            $row['warehouse_label'] = $row['warehouse'] ?? ($hasWarehouse ? 'Склад не указан' : null);
+        }
+        unset($row);
+
+        return array_values($result);
+    }
+
+    private static function moscowLabel(?string $utc): ?string
+    {
+        return !self::isUtcMoment($utc) ? null : (new \DateTimeImmutable($utc))
+            ->setTimezone(new \DateTimeZone('Europe/Moscow'))->format('d.m.Y H:i');
     }
 
     /** "486000.00" RUB reads as "486 000 ₽"; kopecks stay when they are not zero. String only, never a float. */
