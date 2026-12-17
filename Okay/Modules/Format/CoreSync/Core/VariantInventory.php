@@ -225,13 +225,13 @@ final class VariantInventory
         ];
     }
 
-    /** One line for a product list, for example "Supplier (МРЦ): 1 990 ₽"; null without MRC. */
+    /** One line for a product list, for example "МРЦ 1 990 ₽, Supplier"; null without MRC. */
     public static function staffMrcLabel(?array $block): ?string
     {
         $mrc = self::mrc(['mrc' => $block['mrc'] ?? null]);
 
-        return $mrc === null ? null : ($mrc['source'] === null ? 'МРЦ' : $mrc['source'] . ' (МРЦ)')
-            . ': ' . self::moneyLabel($mrc['amount'], $mrc['currency']);
+        return $mrc === null ? null : 'МРЦ ' . self::moneyLabel($mrc['amount'], $mrc['currency'])
+            . ($mrc['source'] === null ? '' : ', ' . $mrc['source']);
     }
 
     /** @param array<int, array> $rows rows of one supplier from displayGroups() */

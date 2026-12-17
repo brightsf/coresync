@@ -240,7 +240,7 @@ final class StaffBlockTest extends TestCase
         $on = [Contract::SETTINGS_STAFF_BLOCK_FIELD => 1];
         $list = (new \Okay\Modules\Format\CoreSync\Extenders\StaffListExtender($this->block($on)))->attach($products(), 'staff');
         self::assertCount(1, $this->queries);
-        self::assertSame("technosouz.ru (МРЦ): 1\u{00A0}990\u{00A0}₽", $list[1]->coresync_staff_mrc);
+        self::assertSame("МРЦ 1\u{00A0}990\u{00A0}₽, technosouz.ru", $list[1]->coresync_staff_mrc);
         foreach ([2, 3, 4] as $id) {
             self::assertFalse(isset($list[$id]->coresync_staff_mrc));
         }
@@ -259,7 +259,7 @@ final class StaffBlockTest extends TestCase
         $this->seed(11, [], ['source' => null] + self::MRC);
         $extender = new \Okay\Modules\Format\CoreSync\Extenders\StaffListExtender($this->block([Contract::SETTINGS_STAFF_BLOCK_FIELD => 1]));
         $list = $extender->attach([(object) ['variant' => (object) ['id' => 11]]], 'staff');
-        self::assertSame("МРЦ: 1\u{00A0}990\u{00A0}₽", $list[0]->coresync_staff_mrc);
+        self::assertSame("МРЦ 1\u{00A0}990\u{00A0}₽", $list[0]->coresync_staff_mrc);
     }
 
     public function testViewGroupsRowsBySupplierInOrderOfAppearance(): void
