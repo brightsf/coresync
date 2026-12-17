@@ -27,6 +27,7 @@ class ExchangeRetentionManager
     /** @var LoggerInterface|null */ private $logger;
     /** @var int */ private $hashBytes = 0;
     /** @var float */ private $scanDeadline = 0.0;
+    /** @var bool */ private $afterRun = false;
 
     public function __construct(Config $config, Settings $settings, ExchangeRetentionEvidence $evidence, ?LoggerInterface $logger = null)
     {
@@ -155,8 +156,23 @@ class ExchangeRetentionManager
         return $this->result($deleted, $bytes, $errors, $plan['next_cursor']);
     }
 
-    /** Periodic cleanup is opt-in and advances its own cursor under the caller's existing lock. */
+    /**
+     * Periodic cleanup is opt-in and advances its own cursor under the caller's existing lock.
+     * The pass is finished, so a pending ping cannot be replaying anything: the next run takes the
+     * lock after us and asks the core for the latest manifest. Waiting for the flag to clear would
+     * stop the cleanup for good where pings arrive more often than a pass takes.
+     */
     public function cleanupTick(): array
+    {
+        $this->afterRun = true;
+        try {
+            return $this->runCleanupTick();
+        } finally {
+            $this->afterRun = false;
+        }
+    }
+
+    private function runCleanupTick(): array
     {
         if (!$this->policy()['enabled']) { return $this->result(0, 0, [], null); }
         $journal = $this->readStateJson('cursor.json');
@@ -275,7 +291,7 @@ class ExchangeRetentionManager
         }
         if ($summary !== 'applied' && $summary !== 'failed') { $item['reason'] = 'mixed_or_unknown'; return $item; }
         if (!empty($this->settings->get(Contract::SETTINGS_FORCE_REAPPLY_KEY))
-            || !empty($this->settings->get(Contract::SETTINGS_PING_PENDING_KEY))) {
+            || (!$this->afterRun && !empty($this->settings->get(Contract::SETTINGS_PING_PENDING_KEY)))) {
             $item['reason'] = 'pending_replay'; return $item;
         }
         $facts = $this->evidence->facts($version);

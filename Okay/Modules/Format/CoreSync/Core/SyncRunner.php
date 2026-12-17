@@ -47,6 +47,14 @@ class SyncRunner
     /** Жёсткий кап добор-прогонов на один вызов run() (против livelock при потоке пингов). */
     private const PING_FOLLOWUP_MAX_ITERATIONS = 3;
 
+    /**
+     * Добор-прогон начинается, только если с начала run() прошло меньше этого, секунды. Иначе цепочка
+     * длинных проходов (ewo: 30-35 минут каждый) выходит за предел планировщика
+     * ({@see SyncSchedule::TIMEOUT}) и не доходит до обновления и уборок в конце run(). Отложенный
+     * пинок остаётся взведённым, его берёт следующий тик крона.
+     */
+    const PING_FOLLOWUP_START_WINDOW = 1800;
+
     /** @var Settings */
     private $settings;
     /** @var SnapshotHttpClient */
@@ -149,6 +157,7 @@ class SyncRunner
                 : self::OUTCOME_LOCK_UNAVAILABLE;
         }
 
+        $startedAt = $this->monotonicSeconds();
         try {
             // Сироты (1.10.10) — до догона схемы: под замком строка running/applying не может
             // принадлежать живому прогону, её процесс погиб без итога (SIGKILL, рестарт apache).
@@ -164,7 +173,7 @@ class SyncRunner
                 return self::OUTCOME_STARTED;
             }
             $this->doRun();
-            $this->drainPendingPings();
+            $this->drainPendingPings($startedAt);
             $this->maybeCheckForUpdate();
             $this->maybeCleanupRetention();
             $this->maybeCleanupExchangeRetention();
@@ -394,6 +403,8 @@ class SyncRunner
     {
         if ($this->exchangeRetention === null) { return; }
         try {
+            // Настройки прочитаны в начале длинного прохода, "перепринять полностью" могли нажать позже.
+            $this->settings->initSettings();
             $this->exchangeRetention->cleanupTick();
         } catch (\Throwable $e) {
             $this->warning('CoreSync exchange retention: cleanup refused safely');
@@ -410,13 +421,15 @@ class SyncRunner
      * Пинок, пришедший во ВРЕМЯ добора, снова взводит флаг (job активен) и не теряется — его берёт
      * следующая итерация. Жёсткий кап против livelock: непрерывный поток пингов не держит воркер
      * вечно, остаток обслужит крон/следующий пинок при простое. Выключение модуля между итерациями
-     * останавливает добор (тот же стоп-кран, что на входе).
+     * останавливает добор (тот же стоп-кран, что на входе). После окна
+     * {@see PING_FOLLOWUP_START_WINDOW} новый добор не начинается, флаг не потребляется.
      */
-    private function drainPendingPings(): void
+    private function drainPendingPings(float $startedAt): void
     {
         $iterations = 0;
         while (
             $iterations < self::PING_FOLLOWUP_MAX_ITERATIONS
+            && $this->monotonicSeconds() - $startedAt < self::PING_FOLLOWUP_START_WINDOW
             && $this->consumePingPending()
             && Contract::isEnabled($this->settings->get(Contract::SETTINGS_KEY))
         ) {
@@ -424,6 +437,12 @@ class SyncRunner
             $this->info('CoreSync: добор отложенного пинка (итерация ' . $iterations . ')');
             $this->doRun();
         }
+    }
+
+    /** Монотонные часы: перевод системного времени не меняет длительность. Seam для тестов. */
+    protected function monotonicSeconds(): float
+    {
+        return hrtime(true) / 1e9;
     }
 
     /**

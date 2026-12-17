@@ -123,7 +123,7 @@ class SyncScheduleTest extends TestCase
 
         $this->assertSame('CoreSync snapshot pull', $task->getName());
         $this->assertSame('*/30 * * * *', $task->getSchedule()->getExpression());
-        $this->assertSame(3600, $task->getTimeout());
+        $this->assertSame(SyncSchedule::TIMEOUT, $task->getTimeout());
 
         $command = $task->getCommand();
         $this->assertInstanceOf(\Closure::class, $command);

@@ -26,7 +26,12 @@ final class SyncSchedule
 {
     const NAME = 'CoreSync snapshot pull';
     const TIME = '*/30 * * * *';
-    const TIMEOUT = 3600;
+    /**
+     * Предел планировщика на один запуск, секунды: по нему ядро убивает процесс задачи, живой он или
+     * нет. Покрывает окно добора ({@see SyncRunner::PING_FOLLOWUP_START_WINDOW}) и ещё один длинный
+     * проход с запасом (наблюдали до 110 минут). Идёт ли прогон, решает замок прогона, а не этот предел.
+     */
+    const TIMEOUT = 14400;
     const RECOVERY_NAME = 'CoreSync run recovery';
     const RECOVERY_TIME = '* * * * *';
 
