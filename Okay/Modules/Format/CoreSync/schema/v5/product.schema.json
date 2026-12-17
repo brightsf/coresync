@@ -460,6 +460,49 @@
             "action": {
               "const": "replace"
             },
+            "mrc": {
+              "description": "Only with variant_inventory_mrc 1.0.0; absent without it.",
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "amount",
+                    "currency",
+                    "source",
+                    "calculated_at"
+                  ],
+                  "properties": {
+                    "amount": {
+                      "type": "string",
+                      "pattern": "^[0-9]{1,20}(\\.[0-9]{1,8})?$"
+                    },
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    },
+                    "source": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 1024
+                    },
+                    "calculated_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+                    }
+                  }
+                }
+              ]
+            },
             "rows": {
               "type": "array",
               "items": {

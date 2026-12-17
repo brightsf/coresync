@@ -15,12 +15,16 @@ final class VariantInventory
     /** Rows carry supplier_sku, offer_url and purchase in addition to the legacy six keys. */
     public const OFFER_DETAILS_CAPABILITY = 'variant_inventory_offer_details';
     public const OFFER_DETAILS_VERSION = '1.0.0';
+    /** The replace block carries a third key mrc: the variant MRC with its supplier and date. */
+    public const MRC_CAPABILITY = 'variant_inventory_mrc';
+    public const MRC_VERSION = '1.0.0';
+    private const MRC_KEYS = ['amount', 'currency', 'source', 'calculated_at'];
     private const DETAIL_KEYS = ['supplier_sku', 'offer_url', 'purchase'];
     private const SUPPLIER_SKU_MAX = 255;
     private const OFFER_URL_MAX = 2048;
 
     /**
-     * @param array $issues Rejected auxiliary links, identified without echoing their contents.
+     * @param array $issues Rejected auxiliary links and MRC, identified without echoing their contents.
      * @return array|null Null preserves inventory; an invalid row link becomes null in accepted rows.
      */
     public static function replacement($block, array &$issues = []): ?array
@@ -29,7 +33,8 @@ final class VariantInventory
         if ($block === ['action' => 'hold']) {
             return null;
         }
-        if (!is_array($block) || count($block) !== 2 || ($block['action'] ?? null) !== 'replace'
+        $hasMrc = is_array($block) && array_key_exists('mrc', $block);
+        if (!is_array($block) || count($block) !== ($hasMrc ? 3 : 2) || ($block['action'] ?? null) !== 'replace'
             || !is_array($block['rows'] ?? null) || !Contract::isList($block['rows'])) {
             throw new ManifestException('Invalid variant inventory action or rows');
         }
@@ -69,8 +74,55 @@ final class VariantInventory
             $rows[$row['key']] = $row;
         }
         ksort($rows, SORT_STRING);
+        if ($hasMrc && $block['mrc'] !== null && self::mrc($block) === null) {
+            $issues[] = ['code' => 'invalid_mrc'];
+        }
 
         return array_values($rows);
+    }
+
+    /**
+     * MRC of a block accepted by replacement(). Auxiliary like offer details: anything malformed is null.
+     *
+     * @param mixed $block
+     * @return array{amount:string, currency:string, source:?string, calculated_at:?string}|null
+     */
+    public static function mrc($block): ?array
+    {
+        $mrc = is_array($block) ? ($block['mrc'] ?? null) : null;
+        if (!is_array($mrc) || count($mrc) !== count(self::MRC_KEYS)
+            || array_diff(self::MRC_KEYS, array_keys($mrc)) !== []
+            || !self::isMoney($mrc['amount'], $mrc['currency'])
+            || ($mrc['source'] !== null && (!is_string($mrc['source'])
+                || trim($mrc['source']) === '' || strlen($mrc['source']) > 1024))
+            || ($mrc['calculated_at'] !== null && !self::isUtcMoment($mrc['calculated_at']))) {
+            return null;
+        }
+
+        // Fixed key order: the stored value is compared with ===.
+        return [
+            'amount' => $mrc['amount'],
+            'currency' => $mrc['currency'],
+            'source' => $mrc['source'],
+            'calculated_at' => $mrc['calculated_at'],
+        ];
+    }
+
+    /** Non-negative decimal string and an ISO code, never a float. */
+    private static function isMoney($amount, $currency): bool
+    {
+        return is_string($amount) && preg_match('/^[0-9]{1,20}(?:\.[0-9]{1,8})?$/D', $amount) === 1
+            && is_string($currency) && preg_match('/^[A-Z]{3}$/D', $currency) === 1;
+    }
+
+    private static function isUtcMoment($value): bool
+    {
+        if (!is_string($value)) {
+            return false;
+        }
+        $moment = \DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s\Z', $value, new \DateTimeZone('UTC'));
+
+        return $moment !== false && $moment->format('Y-m-d\TH:i:s\Z') === $value;
     }
 
     /**
@@ -91,8 +143,7 @@ final class VariantInventory
         }
         $purchase = $row['purchase'];
         if ($purchase !== null && (!is_array($purchase) || count($purchase) !== 2
-            || !is_string($purchase['amount'] ?? null) || !preg_match('/^[0-9]{1,20}(?:\.[0-9]{1,8})?$/D', $purchase['amount'])
-            || !is_string($purchase['currency'] ?? null) || !preg_match('/^[A-Z]{3}$/D', $purchase['currency']))) {
+            || !self::isMoney($purchase['amount'] ?? null, $purchase['currency'] ?? null))) {
             $issues[] = ['code' => 'invalid_purchase', 'row_key' => $row['key']];
             $row['purchase'] = null;
         }

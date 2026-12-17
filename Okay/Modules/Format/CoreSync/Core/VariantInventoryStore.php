@@ -38,18 +38,39 @@ final class VariantInventoryStore
         return hash('sha256', (self::origin($config) ?? '') . '\0' . ($config['channel_code'] ?? ''));
     }
 
-    public function replace(int $variantId, string $scope, array $rows): void
+    /**
+     * Payload forms: a list of rows (every record before 1.12.0, and any record without MRC) or
+     * {"rows": [...], "mrc": {...}}. No MRC keeps the old form, so old records are never rewritten for it.
+     *
+     * @param array|null $mrc value accepted by VariantInventory::mrc()
+     */
+    public function replace(int $variantId, string $scope, array $rows, ?array $mrc = null): void
     {
         $this->query('INSERT INTO ' . self::TABLE . ' (variant_id, scope_key, payload)'
             . ' VALUES (:variant_id, :scope_key, :payload)'
             . ' ON DUPLICATE KEY UPDATE payload = VALUES(payload)', [
                 'variant_id' => $variantId,
                 'scope_key' => $scope,
-                'payload' => json_encode($rows, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'payload' => json_encode($mrc === null ? $rows : ['rows' => $rows, 'mrc' => $mrc], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
             ]);
     }
 
+    /** @return array<int, array> rows by variant ID, without MRC */
     public function forVariants(array $variantIds, string $scope): array
+    {
+        return array_map(static function (array $block): array {
+            return $block['rows'];
+        }, $this->blocksForVariants($variantIds, $scope));
+    }
+
+    /**
+     * Rows and MRC of the variants in one query; a variant without a record is absent.
+     * Staff only: purchase and MRC must never reach a public page, feed or API.
+     *
+     * @param array<int, int|string> $variantIds
+     * @return array<int, array{rows: array<int, array>, mrc: array{amount:string, currency:string, source:?string, calculated_at:?string}|null}>
+     */
+    public function blocksForVariants(array $variantIds, string $scope): array
     {
         $variantIds = array_values(array_unique(array_filter(array_map('intval', $variantIds))));
         if (!$variantIds) {
@@ -60,7 +81,10 @@ final class VariantInventoryStore
 
         $result = [];
         foreach ($this->db->results() as $row) {
-            $result[(int) $row->variant_id] = json_decode($row->payload, true, 512, JSON_THROW_ON_ERROR);
+            $payload = json_decode($row->payload, true, 512, JSON_THROW_ON_ERROR);
+            $result[(int) $row->variant_id] = array_key_exists('rows', $payload)
+                ? ['rows' => $payload['rows'], 'mrc' => $payload['mrc'] ?? null]
+                : ['rows' => $payload, 'mrc' => null];
         }
         return $result;
     }

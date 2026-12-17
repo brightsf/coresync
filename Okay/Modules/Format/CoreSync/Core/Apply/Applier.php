@@ -2552,7 +2552,7 @@ class Applier
                 }
                 $map = $this->map->find(Contract::ENTITY_PRODUCT, $external);
                 if ($map === null || (string) $map->applied_hash
-                    !== $this->v5PolicyHash((string) $line['hash'])) {
+                    !== $this->v5PolicyHash($this->productLineHash($line))) {
                     throw new ManifestException('v5 adoption resumed product policy digest mismatch');
                 }
                 return;
@@ -4686,7 +4686,7 @@ class Applier
     private function applyProductV3Line(array $line, ApplyStats $stats): void
     {
         $externalId = (string) $line['external_id'];
-        $hash = $this->v5PolicyHash((string) $line['hash']);
+        $hash = $this->v5PolicyHash($this->productLineHash($line));
         $data = (array) $line['data'];
         foreach ($data['translations'] as &$translation) {
             $translation = $this->omitOversizedProductTexts($translation, $stats, $externalId, $translation['language']);
@@ -4731,6 +4731,8 @@ class Applier
             }
             if ($this->mediaPreview !== null) {
                 $this->mediaPreview->recordSkip('product', $externalId, (int) $row->local_id);
+            } else {
+                $this->refreshSkippedProductInventory((array) $data['variants']);
             }
             $stats->skipped++;
 
@@ -5725,9 +5727,45 @@ class Applier
                 throw new ManifestException('Variant inventory storage has not been upgraded');
             }
             $scope = VariantInventoryStore::scope($this->config());
-            $current = $this->variantInventoryStore->forVariants([$localVariantId], $scope)[$localVariantId] ?? [];
-            if ($current !== $rows) {
-                $this->variantInventoryStore->replace($localVariantId, $scope, $rows);
+            $mrc = VariantInventory::mrc($variant['inventory']);
+            $current = $this->variantInventoryStore->blocksForVariants([$localVariantId], $scope)[$localVariantId]
+                ?? ['rows' => [], 'mrc' => null];
+            if ($current !== ['rows' => $rows, 'mrc' => $mrc]) {
+                $this->variantInventoryStore->replace($localVariantId, $scope, $rows, $mrc);
+            }
+        }
+    }
+
+    /**
+     * Отпечаток строки товара без variants[].inventory.mrc. МРЦ не относится к цене и остатку витрины:
+     * её появление или изменение не должно переприменять товар и переписывать намеренно отличающуюся
+     * цену. Без МРЦ это хеш ядра как есть, поэтому ранее записанные отпечатки остаются в силе.
+     */
+    private function productLineHash(array $line): string
+    {
+        $data = (array) ($line['data'] ?? []);
+        $hasMrc = false;
+        foreach ((array) ($data['variants'] ?? []) as $index => $variant) {
+            if (is_array($variant['inventory'] ?? null) && array_key_exists('mrc', $variant['inventory'])) {
+                unset($data['variants'][$index]['inventory']['mrc']);
+                $hasMrc = true;
+            }
+        }
+
+        return $hasMrc ? FilterSeoRowValidator::canonicalHash($data) : (string) $line['hash'];
+    }
+
+    /** Товар пропущен по отпечатку, а МРЦ в отпечаток не входит: сверяется с хранилищем отдельно. */
+    private function refreshSkippedProductInventory(array $variants): void
+    {
+        foreach ($variants as $variant) {
+            $variantExternal = (string) ($variant['external_id'] ?? '');
+            if (!array_key_exists('inventory', $variant) || isset($this->deletedVariants[$variantExternal])) {
+                continue;
+            }
+            $localVariantId = (int) ($this->map->localId(Contract::ENTITY_VARIANT, $variantExternal) ?? 0);
+            if ($localVariantId > 0) {
+                $this->applyVariantInventory($variant, $localVariantId);
             }
         }
     }
