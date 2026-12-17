@@ -190,6 +190,11 @@ final class ChangeJournalTest extends TestCase
             $row('price', '1234567.5', null), $row('stock', null, '0'), $row('currency', '2', '9'),
             $row('purchase', '10 RUB', '1000.25 USD', 's'), $row('visible', '1', '0', null, 7),
         ], [1 => 'Насос'], ['2' => 'RUR']);
+        self::assertSame("1\u{00A0}000,25\u{00A0}USD", $rows[3]['new'], 'a sum never breaks across lines');
+        foreach ($rows as &$plain) {
+            $plain = ['old' => str_replace("\u{00A0}", ' ', $plain['old']), 'new' => str_replace("\u{00A0}", ' ', $plain['new'])] + $plain;
+        }
+        unset($plain);
         self::assertSame(['18.12.2026 00:30', 'Насос', '1 234 567,50', 'нет', ''], [$rows[0]['time'], $rows[0]['product'], $rows[0]['old'], $rows[0]['new'], $rows[0]['warehouse']]);
         self::assertSame(['всегда в наличии', '0'], [$rows[1]['old'], $rows[1]['new']]);
         self::assertSame(['RUR', '9'], [$rows[2]['old'], $rows[2]['new']]);

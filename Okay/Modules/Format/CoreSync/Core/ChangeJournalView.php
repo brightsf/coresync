@@ -72,8 +72,10 @@ final class ChangeJournalView
         }
         if (in_array($kind, [ChangeJournal::PRICE, ChangeJournal::OLD_PRICE, ChangeJournal::VARIANT_CREATED, ChangeJournal::MRC, ChangeJournal::PURCHASE], true)
             && preg_match('/^(\d+)(\.\d+)?( [A-Z]{3})?$/D', $value, $part)) {
-            return preg_replace('/\B(?=(\d{3})+$)/', ' ', $part[1])
+            $label = preg_replace('/\B(?=(\d{3})+$)/', ' ', $part[1])
                 . ($part[2] ?? '' ? ',' . str_pad(substr($part[2], 1), 2, '0') : '') . str_replace(' RUB', ' ₽', $part[3] ?? '');
+
+            return str_replace(' ', "\u{00A0}", $label); // a sum never breaks across lines
         }
 
         return $value;

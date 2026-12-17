@@ -4,12 +4,13 @@
     .coresync-journal-table td, .coresync-journal-table th { padding: 8px 10px; vertical-align: top; text-align: left; }
     .coresync-journal-table tbody tr { border-top: 1px solid #e6e6e6; }
     .coresync-journal-value { white-space: nowrap; }
+    .coresync-journal-new { font-weight: 600; }
 </style>
 
 <div class="row">
     <div class="col-lg-12">
         <div class="wrap_heading">
-            <div class="box_heading heading_page">Журнал изменений{if $journal_total} - {if $journal_total_more}больше {/if}{$journal_total}{/if}</div>
+            <div class="box_heading heading_page">Журнал изменений{if $journal_total} - {$journal_total}{if $journal_total_more} и больше{/if}{/if}</div>
         </div>
         <p class="text-muted">Что поменял обмен с b2bCRM. Время московское, строки хранятся {$journal_days} дней.</p>
     </div>
@@ -74,7 +75,7 @@
                         </td>
                         <td>{$row.kind|escape}</td>
                         <td>{$row.old|escape}</td>
-                        <td><strong>{$row.new|escape}</strong></td>
+                        <td class="coresync-journal-new">{$row.new|escape}</td>
                         <td>{$row.supplier|escape}</td>
                         <td>{$row.warehouse|escape}</td>
                         <td>{$row.version}</td>
