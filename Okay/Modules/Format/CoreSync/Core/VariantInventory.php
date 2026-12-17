@@ -257,9 +257,15 @@ final class VariantInventory
             $hasWarehouse = $hasWarehouse || $row['warehouse'] !== null;
 
             // Two supplier pages may carry one article with the same values: the freshest is shown.
-            $same = json_encode([$row['warehouse'], $row['supplier_sku'], $row['quantity'], $row['purchase_label']]);
-            if (!isset($result[$same]) || (string) $row['observed_at'] > (string) $result[$same]['observed_at']) {
+            // Without an article only the page tells the offers apart.
+            $same = json_encode([$row['warehouse'], $row['supplier_sku'], $row['quantity'], $row['purchase_label'],
+                $row['supplier_sku'] === null ? $row['offer_url'] : null]);
+            $seen = $result[$same] ?? null;
+            if ($seen === null || (string) $row['observed_at'] > (string) $seen['observed_at']) {
+                $row['offer_url'] = $row['offer_url'] ?? ($seen['offer_url'] ?? null);
                 $result[$same] = $row;
+            } elseif ($seen['offer_url'] === null) {
+                $result[$same]['offer_url'] = $row['offer_url'];
             }
         }
         foreach ($result as &$row) {

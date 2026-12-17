@@ -190,6 +190,19 @@ final class StaffBlockTest extends TestCase
         self::assertSame(['b', 'd', 'e', 'f', 'g'], array_column($rows, 'key'));
     }
 
+    public function testCollapsedOfferKeepsALinkAndPagesWithoutArticleStay(): void
+    {
+        $old = ['observed_at' => '2026-12-16T10:00:00Z', 'offer_url' => 'https://a.example/1'];
+        $new = ['observed_at' => '2026-12-17T10:00:00Z', 'offer_url' => null];
+        foreach ([[$old, $new], [$new, $old]] as $pair) {
+            $rows = $this->staffRows($pair);
+            self::assertCount(1, $rows);
+            self::assertSame('2026-12-17T10:00:00Z', $rows[0]['observed_at']);
+            self::assertSame('https://a.example/1', $rows[0]['offer_url']);
+        }
+        self::assertCount(2, $this->staffRows([['supplier_sku' => null, 'offer_url' => 'https://a.example/1'], ['supplier_sku' => null, 'offer_url' => 'https://a.example/2']]));
+    }
+
     public function testViewDatesAreMoscowTimeWithoutAZoneLabel(): void
     {
         $view = VariantInventory::staffView(['rows' => [$this->row(['observed_at' => '2026-12-16T22:30:00Z'])], 'mrc' => self::MRC]);
