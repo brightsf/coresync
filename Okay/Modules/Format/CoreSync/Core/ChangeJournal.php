@@ -12,8 +12,8 @@ use Psr\Log\LoggerInterface;
 
 /**
  * What an exchange changed: value before, value after, supplier and warehouse. Rows are collected in
- * memory and written in batches. The journal is never a reason to stop an exchange: no public method of the
- * writing side throws, and the first failed write switches the journal off until the next exchange.
+ * memory and written in batches. The journal is never a reason to stop an exchange: no public method called
+ * during the exchange throws, and the first failed write switches the journal off until the next exchange.
  *
  * Staff only: rows hold purchase prices and MRC.
  */
@@ -23,6 +23,10 @@ class ChangeJournal
     public const READY = 'format_coresync_change_journal_ready';
     public const RETENTION_DAYS = 60;
     public const PAGE_SIZE = 50;
+    /** The page counts and turns over no more rows than this: the table may hold millions. */
+    public const MAX_LISTED = 10000;
+    /** Fits a full index on every supported MySQL. */
+    public const SUPPLIER_LENGTH = 190;
 
     public const PRICE = 'price';
     public const OLD_PRICE = 'old_price';
@@ -107,22 +111,25 @@ class ChangeJournal
         if (!$this->active || !is_object($before)) {
             return [];
         }
-        $rows = [];
-        foreach (['price' => self::PRICE, 'compare_price' => self::OLD_PRICE] as $field => $kind) {
-            if (array_key_exists($field, $fields)) {
-                $rows[] = $this->difference($variantId, $kind, self::money($before->$field ?? null), self::money($fields[$field]));
-            }
-        }
-        if (array_key_exists('currency_id', $fields)) {
-            $rows[] = $this->difference($variantId, self::CURRENCY, (string) (int) ($before->currency_id ?? 0), (string) (int) $fields['currency_id']);
-        }
-        if (array_key_exists('stock', $fields)) {
-            // The entity replaces NULL (always in stock) with the order limit and raises the infinity flag.
-            $stock = !empty($before->infinity) || ($before->stock ?? null) === null ? null : (string) (int) $before->stock;
-            $rows[] = $this->difference($variantId, self::STOCK, $stock, $fields['stock'] === null ? null : (string) (int) $fields['stock']);
-        }
 
-        return array_values(array_filter($rows));
+        return $this->guarded(function () use ($variantId, $before, $fields): array {
+            $rows = [];
+            foreach (['price' => self::PRICE, 'compare_price' => self::OLD_PRICE] as $field => $kind) {
+                if (array_key_exists($field, $fields)) {
+                    $rows[] = $this->difference($variantId, $kind, self::money($before->$field ?? null), self::money($fields[$field]));
+                }
+            }
+            if (array_key_exists('currency_id', $fields)) {
+                $rows[] = $this->difference($variantId, self::CURRENCY, (string) (int) ($before->currency_id ?? 0), (string) (int) $fields['currency_id']);
+            }
+            if (array_key_exists('stock', $fields)) {
+                // The entity replaces NULL (always in stock) with the order limit and raises the infinity flag.
+                $stock = !empty($before->infinity) || ($before->stock ?? null) === null ? null : (string) (int) $before->stock;
+                $rows[] = $this->difference($variantId, self::STOCK, $stock, $fields['stock'] === null ? null : (string) (int) $fields['stock']);
+            }
+
+            return array_values(array_filter($rows));
+        });
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -143,29 +150,32 @@ class ChangeJournal
         if (!$this->active) {
             return [];
         }
-        $result = [];
-        $source = $mrc['source'] ?? $before['mrc']['source'] ?? null;
-        $result[] = $this->difference($variantId, self::MRC, self::amount($before['mrc'] ?? null), self::amount($mrc), $source);
 
-        $old = array_column($before['rows'] ?? [], null, 'key');
-        $new = array_column($rows, null, 'key');
-        foreach ($new as $key => $row) {
-            if (!isset($old[$key])) {
-                $result[] = $this->row($variantId, self::OFFER_ADDED, null, self::offer($row), $row['source'], $row['warehouse']);
-                continue;
-            }
-            $was = $old[$key];
-            $result[] = $this->difference($variantId, self::SUPPLIER_STOCK, self::quantity($was), self::quantity($row), $row['source'], $row['warehouse']);
-            // Rows stored by cores without offer details have no purchase key: nothing to compare with.
-            if (array_key_exists('purchase', $was) && array_key_exists('purchase', $row)) {
-                $result[] = $this->difference($variantId, self::PURCHASE, self::amount($was['purchase']), self::amount($row['purchase']), $row['source'], $row['warehouse']);
-            }
-        }
-        foreach (array_diff_key($old, $new) as $row) {
-            $result[] = $this->row($variantId, self::OFFER_REMOVED, self::offer($row), null, $row['source'], $row['warehouse']);
-        }
+        return $this->guarded(function () use ($variantId, $before, $rows, $mrc): array {
+            $result = [];
+            $source = $mrc['source'] ?? $before['mrc']['source'] ?? null;
+            $result[] = $this->difference($variantId, self::MRC, self::amount($before['mrc'] ?? null), self::amount($mrc), $source);
 
-        return array_values(array_filter($result));
+            $old = array_column($before['rows'] ?? [], null, 'key');
+            $new = array_column($rows, null, 'key');
+            foreach ($new as $key => $row) {
+                if (!isset($old[$key])) {
+                    $result[] = $this->row($variantId, self::OFFER_ADDED, null, self::offer($row), $row['source'], $row['warehouse']);
+                    continue;
+                }
+                $was = $old[$key];
+                $result[] = $this->difference($variantId, self::SUPPLIER_STOCK, self::quantity($was), self::quantity($row), $row['source'], $row['warehouse']);
+                // Rows stored by cores without offer details have no purchase key: nothing to compare with.
+                if (array_key_exists('purchase', $was) && array_key_exists('purchase', $row)) {
+                    $result[] = $this->difference($variantId, self::PURCHASE, self::amount($was['purchase']), self::amount($row['purchase']), $row['source'], $row['warehouse']);
+                }
+            }
+            foreach (array_diff_key($old, $new) as $row) {
+                $result[] = $this->row($variantId, self::OFFER_REMOVED, self::offer($row), null, $row['source'], $row['warehouse']);
+            }
+
+            return array_values(array_filter($result));
+        });
     }
 
     /** @param mixed $before @return array<int, array<string, mixed>> */
@@ -177,6 +187,17 @@ class ChangeJournal
         $row = $this->difference(0, self::VISIBLE, (string) (int) $before->visible, (string) $after);
 
         return $row === null ? [] : [['product_id' => $productId] + $row];
+    }
+
+    private function guarded(callable $changes): array
+    {
+        try {
+            return $changes();
+        } catch (\Throwable $e) {
+            $this->fail($e);
+
+            return [];
+        }
     }
 
     /** @param array<int, array<string, mixed>> $rows confirmed changes */
@@ -191,7 +212,7 @@ class ChangeJournal
                 continue;
             }
             $this->left--;
-            $this->buffer[] = $row;
+            $this->buffer[] = $row + ['created' => gmdate('Y-m-d H:i:s', $this->now())];
         }
         if (count($this->buffer) >= self::BATCH) {
             $this->flush();
@@ -205,7 +226,7 @@ class ChangeJournal
             return;
         }
         if ($this->lost > 0) {
-            $this->buffer[] = $this->row(0, self::LIMIT, null, (string) $this->lost);
+            $this->buffer[] = $this->row(0, self::LIMIT, null, (string) $this->lost) + ['created' => gmdate('Y-m-d H:i:s', $this->now())];
             $this->warning('CoreSync: журнал изменений заполнен, не записано строк: ' . $this->lost);
         }
         $this->flush();
@@ -236,13 +257,14 @@ class ChangeJournal
 
     /**
      * @param array{query?:string, kind?:string, supplier?:string, from?:string, to?:string} $filter days are Moscow days
-     * @return array{rows: array<int, object>, total: int}
+     * @return array{rows: array<int, object>, total: int} total is at most MAX_LISTED
      */
     public function page(array $filter, int $page): array
     {
         [$where, $bind] = $this->conditions($filter);
-        $total = (int) ($this->rows('SELECT COUNT(*) AS n FROM ' . self::TABLE . ' j' . $where, $bind)[0]->n ?? 0);
-        $offset = max(0, $page - 1) * self::PAGE_SIZE;
+        $total = (int) ($this->rows('SELECT COUNT(*) AS n FROM (SELECT 1 FROM ' . self::TABLE . ' j' . $where
+            . ' LIMIT ' . self::MAX_LISTED . ') AS listed', $bind)[0]->n ?? 0);
+        $offset = min(max(0, $page - 1) * self::PAGE_SIZE, self::MAX_LISTED - self::PAGE_SIZE);
 
         return ['total' => $total, 'rows' => $this->rows('SELECT j.* FROM ' . self::TABLE . ' j' . $where
             . ' ORDER BY j.id DESC LIMIT ' . self::PAGE_SIZE . ' OFFSET ' . $offset, $bind)];
@@ -290,9 +312,10 @@ class ChangeJournal
 
     // ------------------------------------------------------------------ internals
 
-    private function flush(): void
+    /** Writes the collected rows now, for example before a long media phase. */
+    public function flush(): void
     {
-        if ($this->buffer === []) {
+        if (!$this->active || $this->buffer === []) {
             return;
         }
         $rows = $this->buffer;
@@ -316,17 +339,18 @@ class ChangeJournal
             }
         }
         $values = [];
-        $bind = ['job' => $this->jobId, 'version' => $this->snapshotVersion, 'created' => gmdate('Y-m-d H:i:s', $this->now())];
+        $bind = ['job' => $this->jobId, 'version' => $this->snapshotVersion];
         foreach ($rows as $n => $row) {
             $variant = $variants[$row['variant_id']] ?? null;
             $cells = [
+                'created' => $row['created'],
                 'product_id' => (int) ($row['product_id'] ?? $variant->product_id ?? 0),
                 'variant_id' => $row['variant_id'],
                 'sku' => self::cut($variant === null ? null : (string) $variant->sku),
                 'kind' => $row['kind'],
                 'old_value' => self::cut($row['old_value']),
                 'new_value' => self::cut($row['new_value']),
-                'supplier' => self::cut($row['supplier']),
+                'supplier' => self::cut($row['supplier'], self::SUPPLIER_LENGTH),
                 'warehouse' => self::cut($row['warehouse']),
             ];
             $names = [];
@@ -334,7 +358,7 @@ class ChangeJournal
                 $bind[$name . $n] = $value;
                 $names[] = ':' . $name . $n;
             }
-            $values[] = '(:job, :version, :created, ' . implode(', ', $names) . ')';
+            $values[] = '(:job, :version, ' . implode(', ', $names) . ')';
         }
         $this->execute('INSERT INTO ' . self::TABLE . ' (job_id, snapshot_version, created, product_id, variant_id, sku, kind,'
             . ' old_value, new_value, supplier, warehouse) VALUES ' . implode(', ', $values), $bind);
@@ -381,9 +405,9 @@ class ChangeJournal
         return 'остаток ' . (self::quantity($row) ?? 'не указан') . ($purchase === null ? '' : ', закупка ' . $purchase);
     }
 
-    private static function cut(?string $value): ?string
+    private static function cut(?string $value, int $length = 255): ?string
     {
-        return $value === null ? null : mb_substr($value, 0, 255, 'UTF-8');
+        return $value === null ? null : mb_substr($value, 0, $length, 'UTF-8');
     }
 
     /** @return array<int, object> */

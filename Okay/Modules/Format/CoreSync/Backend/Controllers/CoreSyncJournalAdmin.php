@@ -50,6 +50,7 @@ class CoreSyncJournalAdmin extends IndexAdmin
 
         $this->design->assign('journal_rows', ChangeJournalView::rows($data['rows'], $names, $currencies));
         $this->design->assign('journal_total', $data['total']);
+        $this->design->assign('journal_total_more', $data['total'] >= ChangeJournal::MAX_LISTED);
         $this->design->assign('journal_kinds', ChangeJournalView::KINDS);
         $this->design->assign('journal_suppliers', $suppliers);
         $this->design->assign('journal_filter', $filter);

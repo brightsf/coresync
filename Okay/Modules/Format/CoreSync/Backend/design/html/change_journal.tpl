@@ -9,7 +9,7 @@
 <div class="row">
     <div class="col-lg-12">
         <div class="wrap_heading">
-            <div class="box_heading heading_page">Журнал изменений{if $journal_total} - {$journal_total}{/if}</div>
+            <div class="box_heading heading_page">Журнал изменений{if $journal_total} - {if $journal_total_more}больше {/if}{$journal_total}{/if}</div>
         </div>
         <p class="text-muted">Что поменял обмен с b2bCRM. Время московское, строки хранятся {$journal_days} дней.</p>
     </div>

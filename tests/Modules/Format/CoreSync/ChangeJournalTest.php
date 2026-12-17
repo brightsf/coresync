@@ -28,6 +28,8 @@ final class ChangeJournalTest extends TestCase
     /** @var array<int, string> запросы журнала */
     private $queries = [];
     private $broken = false;
+    private $brokenInsert = false;
+    private $clock = 1797500000;
     private $config = ['change_journal' => 1];
     private $span = 0;
 
@@ -94,6 +96,59 @@ final class ChangeJournalTest extends TestCase
     public function brokenAndDisabled(): array
     {
         return ['off' => [[], false], 'off explicitly' => [['change_journal' => 0], false], 'table is unavailable' => [['change_journal' => 1], true]];
+    }
+
+    public function testFailedInsertSwitchesTheJournalOffUntilTheNextExchange(): void
+    {
+        $expected = $this->siteAfterTwoExchanges();
+        $this->stored = $this->written = [];
+        $this->brokenInsert = true;
+        self::assertSame($expected, $this->siteAfterTwoExchanges());
+        $journal = $this->journal(5000);
+        $journal->begin(1, 1);
+        $journal->add($journal->createdVariant(1, ['price' => '1']));
+        $journal->flush();
+        self::assertFalse($journal->isActive());
+        $this->brokenInsert = false;
+        $journal->begin(2, 2);
+        $journal->add($journal->createdVariant(1, ['price' => '1']));
+        $journal->finish();
+        self::assertCount(1, $this->written);
+    }
+
+    /** Оборванное чтение "было" очищает начатый запрос общей сущности и не мешает следующей записи. */
+    public function testBrokenReadBeforeWriteResetsTheEntity(): void
+    {
+        $env = $this->env();
+        $entity = new class {
+            public $flushed = 0;
+
+            public function findOne(array $filter)
+            {
+                throw new \RuntimeException('query was killed');
+            }
+
+            public function flush(): void
+            {
+                $this->flushed++;
+            }
+        };
+        $this->sync($env, 'full', $this->row([$this->offer('a', 7, '1.00')], '1.00'));
+        $method = new \ReflectionMethod($env->applier, 'readBeforeWrite');
+        $method->setAccessible(true);
+        self::assertNull($method->invoke($env->applier, $entity, 1));
+        self::assertSame(1, $entity->flushed);
+    }
+
+    public function testTimeIsTheMomentOfTheChangeNotOfTheBatch(): void
+    {
+        $journal = $this->journal(5000);
+        $journal->begin(1, 1);
+        $journal->add($journal->createdVariant(1, ['price' => '1']));
+        $this->clock += 1800;
+        $journal->add($journal->createdVariant(2, ['price' => '1']));
+        $journal->finish();
+        self::assertSame(1800, strtotime($this->written[1]['created']) - strtotime($this->written[0]['created']));
     }
 
     public function testRunAndTableLimitsStopRecordingWithAServiceRow(): void
@@ -240,14 +295,14 @@ final class ChangeJournalTest extends TestCase
         $last = '';
         $db->method('query')->willReturnCallback(function ($query) use (&$last) {
             $last = $this->queries[] = $query->getStatement();
-            if ($this->broken) {
+            if ($this->broken || ($this->brokenInsert && strpos($last, 'INSERT INTO') === 0)) {
                 return false;
             }
             if (strpos($last, 'INSERT INTO') === 0) {
                 $bind = $query->getBindValues();
                 for ($i = 0; array_key_exists('kind' . $i, $bind); $i++) {
                     $row = [];
-                    foreach (['variant_id', 'kind', 'old_value', 'new_value', 'supplier', 'warehouse'] as $field) {
+                    foreach (['variant_id', 'kind', 'old_value', 'new_value', 'supplier', 'warehouse', 'created'] as $field) {
                         $row[$field] = $bind[$field . $i];
                     }
                     $this->written[] = $row;
@@ -260,13 +315,20 @@ final class ChangeJournalTest extends TestCase
             return strpos($last, 'MAX(id)') !== false ? [(object) ['span' => $this->span]] : [];
         });
 
-        return new class($db, $this->factory(), $this->settings(), $limit) extends ChangeJournal {
+        return new class($db, $this->factory(), $this->settings(), $limit, function (): int { return $this->clock; }) extends ChangeJournal {
             private $limit;
+            private $clock;
 
-            public function __construct($db, $queries, $settings, int $limit)
+            public function __construct($db, $queries, $settings, int $limit, callable $clock)
             {
+                $this->clock = $clock;
                 parent::__construct($db, $queries, $settings);
                 $this->limit = $limit;
+            }
+
+            protected function now(): int
+            {
+                return ($this->clock)();
             }
 
             protected function maxRowsPerRun(): int

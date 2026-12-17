@@ -584,8 +584,8 @@ class Init extends AbstractInit
             . 'snapshot_version BIGINT UNSIGNED NOT NULL, created DATETIME NOT NULL, '
             . 'product_id INT UNSIGNED NOT NULL DEFAULT 0, variant_id INT UNSIGNED NOT NULL DEFAULT 0, '
             . 'sku VARCHAR(255) NULL, kind VARCHAR(24) NOT NULL, old_value VARCHAR(255) NULL, new_value VARCHAR(255) NULL, '
-            . 'supplier VARCHAR(255) NULL, warehouse VARCHAR(255) NULL, '
-            . 'PRIMARY KEY (id), KEY created_lookup (created), KEY product_lookup (product_id, id)'
+            . 'supplier VARCHAR(' . ChangeJournal::SUPPLIER_LENGTH . ') NULL, warehouse VARCHAR(255) NULL, '
+            . 'PRIMARY KEY (id), KEY created_lookup (created), KEY kind_lookup (kind), KEY supplier_lookup (supplier)'
             . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
         );
         $this->installSettings()->set(ChangeJournal::READY, '1');

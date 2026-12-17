@@ -2462,6 +2462,10 @@ class Applier
             $this->mediaPreview->setPhase('absent');
         }
         $held = $this->applyAbsent($manifest, $stats, $seenProducts);
+        // Картинки могут идти десятки минут: строки журнала записываются до них.
+        if ($this->changeJournal !== null) {
+            $this->changeJournal->flush();
+        }
 
         if ($this->mediaPreview !== null) {
             $this->mediaPreview->setPhase('media');
@@ -5799,6 +5803,11 @@ class Applier
 
             return is_object($row) ? $row : null;
         } catch (\Throwable $e) {
+            // Оборванное чтение оставляет в общей сущности начатый запрос, следующий find() упал бы на нём.
+            if (method_exists($entity, 'flush')) {
+                $entity->flush();
+            }
+
             return null;
         }
     }
