@@ -195,6 +195,17 @@
                 </div>
                 <details class="text-muted"><summary>Как сохраняются цены</summary>{$btr->format_coresync__sync_prices_hint|escape}</details>
             </div>
+            <div class="form-group">
+                <input type="hidden" name="settings[staff_block]" value="0">
+                <div class="okay_switch clearfix">
+                    <label class="switch_label" for="coresync_staff_block">{$btr->format_coresync__staff_block|escape}</label>
+                    <label class="switch switch-default">
+                        <input class="switch-input" type="checkbox" id="coresync_staff_block" name="settings[staff_block]" value="1" {if $coresync.staff_block}checked{/if}>
+                        <span class="switch-label"></span><span class="switch-handle"></span>
+                    </label>
+                </div>
+                <details class="text-muted"><summary>Кто видит блок</summary>{$btr->format_coresync__staff_block_hint|escape}</details>
+            </div>
         </div>
         <div class="col-lg-4">
             <div class="form-group">

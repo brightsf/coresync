@@ -8,6 +8,7 @@ use Okay\Core\Design;
 use Okay\Core\Modules\Modules;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
+use Okay\Core\Managers;
 use Okay\Core\OkayContainer\Reference\ServiceReference as SR;
 use Okay\Core\Settings;
 use Okay\Modules\Format\CoreSync\Core\Apply\Applier;
@@ -17,6 +18,8 @@ use Okay\Modules\Format\CoreSync\Frontend\CategoryFeaturePlatformAdapter;
 use Okay\Modules\Format\CoreSync\Frontend\CategoryFeatureSettingsExtender;
 use Okay\Modules\Format\CoreSync\Frontend\Okay421CategoryFeatureAdapter;
 use Okay\Modules\Format\CoreSync\Frontend\Okay452CategoryFeatureAdapter;
+use Okay\Modules\Format\CoreSync\Core\StaffAccess;
+use Okay\Modules\Format\CoreSync\Core\StaffBlock;
 use Okay\Modules\Format\CoreSync\Core\VariantInventoryStore;
 use Okay\Modules\Format\CoreSync\Core\VariantIdentifiersStore;
 use Okay\Modules\Format\CoreSync\Extenders\VariantIdentifiersProductExtender;
@@ -297,6 +300,14 @@ return [
     VariantInventoryStore::class => [
         'class' => VariantInventoryStore::class,
         'arguments' => [new SR(Database::class), new SR(QueryFactory::class)],
+    ],
+    StaffAccess::class => [
+        'class' => StaffAccess::class,
+        'arguments' => [new SR(EntityFactory::class), new SR(Managers::class)],
+    ],
+    StaffBlock::class => [
+        'class' => StaffBlock::class,
+        'arguments' => [new SR(Settings::class), new SR(VariantInventoryStore::class), new SR(StaffAccess::class)],
     ],
     VariantIdentifiersStore::class => [
         'class' => VariantIdentifiersStore::class,

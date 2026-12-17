@@ -191,4 +191,43 @@ final class VariantInventory
 
         return $groups;
     }
+
+    /**
+     * View model of the storefront staff block for one variant. Null means no data at all (no record,
+     * or a record without rows and MRC). A missing value is null, a real zero stays "0": the template
+     * prints a dash only for null. Dates are labelled like the admin card plus the time zone.
+     *
+     * @param array{rows: array<int, array>, mrc: array|null}|null $block entry of VariantInventoryStore::blocksForVariants()
+     * @return array{mrc: array{amount:?string, source:?string, calculated_at:?string}, groups: array<int, array{source:string, rows:array<int, array>}>}|null
+     */
+    public static function staffView(?array $block): ?array
+    {
+        $rows = (array) ($block['rows'] ?? []);
+        $mrc = self::mrc(['mrc' => $block['mrc'] ?? null]);
+        if ($rows === [] && $mrc === null) {
+            return null;
+        }
+
+        $groups = self::displayGroups($rows);
+        foreach ($groups as &$group) {
+            foreach ($group['rows'] as &$row) {
+                $row['observed_label'] = $row['observed_label'] === null ? null : $row['observed_label'] . ' UTC';
+                $row['quantity_label'] = $row['quantity'] === null ? null : (string) $row['quantity'];
+                $row['offer_url'] = is_string($row['offer_url']) && preg_match('~^https?://~i', $row['offer_url'])
+                    ? $row['offer_url'] : null;
+            }
+            unset($row);
+        }
+        unset($group);
+
+        return [
+            'mrc' => [
+                'amount' => $mrc === null ? null : $mrc['amount'] . ' ' . $mrc['currency'],
+                'source' => $mrc['source'] ?? null,
+                'calculated_at' => $mrc === null || $mrc['calculated_at'] === null ? null
+                    : (new \DateTimeImmutable($mrc['calculated_at']))->format('d.m.Y H:i') . ' UTC',
+            ],
+            'groups' => $groups,
+        ];
+    }
 }

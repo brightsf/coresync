@@ -80,6 +80,7 @@ class CoreSyncAdmin extends IndexAdmin
             // трогал) молча выключает обмен.
             'enabled'           => Contract::isEnabled($data),
             'sync_prices'       => Contract::syncPrices($data),
+            'staff_block'       => Contract::staffBlock($data),
             // Лимит документов за обмен: хранится в байтах, в форме МиБ (не меньше 1).
             'documents_max_mib' => max(1, intdiv(Contract::documentsMaxBytes($data), 1048576)),
             'run_trigger'       => Contract::runTrigger($data),
@@ -565,6 +566,9 @@ class CoreSyncAdmin extends IndexAdmin
             Contract::SETTINGS_SYNC_PRICES_FIELD => array_key_exists(Contract::SETTINGS_SYNC_PRICES_FIELD, $post)
                 ? (!empty($post[Contract::SETTINGS_SYNC_PRICES_FIELD]) ? 1 : 0)
                 : (Contract::syncPrices($current) ? 1 : 0),
+            Contract::SETTINGS_STAFF_BLOCK_FIELD => array_key_exists(Contract::SETTINGS_STAFF_BLOCK_FIELD, $post)
+                ? (!empty($post[Contract::SETTINGS_STAFF_BLOCK_FIELD]) ? 1 : 0)
+                : (Contract::staffBlock($current) ? 1 : 0),
             Contract::SETTINGS_DOCUMENTS_MAX_BYTES_FIELD => $this->documentsMaxBytes($post, $current),
             Contract::SETTINGS_RUN_TRIGGER_FIELD => $runTrigger,
             Contract::SETTINGS_PHP_CLI_FIELD => $phpCliPath,

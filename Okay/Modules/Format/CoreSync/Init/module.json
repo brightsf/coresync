@@ -23,6 +23,10 @@
           {
             "find": "<div id=\"fn_products_tab\"",
             "appendBefore": "product_documents_mod.tpl"
+          },
+          {
+            "find": "<div class=\"d-flex flex-wrap align-items-center details_boxed__price_amount",
+            "appendAfter": "product_staff_block.tpl"
           }
         ]
       }

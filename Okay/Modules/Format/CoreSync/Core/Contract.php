@@ -159,6 +159,8 @@ class Contract
     /** Поле настроек «Модуль включён» (стоп-кран оператора) внутри SETTINGS_KEY. */
     const SETTINGS_ENABLED_FIELD = 'enabled';
     const SETTINGS_SYNC_PRICES_FIELD = 'sync_prices';
+    /** Блок "МРЦ, закупка и остатки" на странице товара для сотрудника (1.12.0). */
+    const SETTINGS_STAFF_BLOCK_FIELD = 'staff_block';
 
     /**
      * Поле настроек "запуск обмена" (coresync-trigger-module). `cron`: витрина сама опрашивает ядро
@@ -200,6 +202,18 @@ class Contract
 
         return !array_key_exists(self::SETTINGS_SYNC_PRICES_FIELD, $data)
             || !empty($data[self::SETTINGS_SYNC_PRICES_FIELD]);
+    }
+
+    /**
+     * Блок для сотрудника на странице товара. Отсутствующий ключ = ВЫКЛЮЧЕНО: модуль общий для многих
+     * сайтов, после обновления на них ничего не должно измениться, пока оператор не включит блок.
+     *
+     * @param mixed $rawSettings значение Settings::get(self::SETTINGS_KEY)
+     */
+    public static function staffBlock($rawSettings): bool
+    {
+        return is_array($rawSettings) && !empty($rawSettings[self::SETTINGS_STAFF_BLOCK_FIELD])
+            && (string) $rawSettings[self::SETTINGS_STAFF_BLOCK_FIELD] !== '0';
     }
 
     /**
