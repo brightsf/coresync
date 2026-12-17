@@ -696,6 +696,42 @@ class CoreSyncAdminTest extends TestCase
         $this->assertArrayNotHasKey('message_error', $this->assigned);
     }
 
+    /** 1.12.0: переключатель блока для сотрудника. Нет в форме или в настройках: выключено. */
+    public function testStaffBlockSwitchIsSavedAndKeptWhenTheFormDoesNotSendIt(): void
+    {
+        $cases = [
+            'on' => [[], ['staff_block' => '1'], 1],
+            'off' => [['staff_block' => 1], ['staff_block' => '0'], 0],
+            'old form keeps on' => [['staff_block' => 1], [], 1],
+            'old form keeps absent off' => [[], [], 0],
+        ];
+        foreach ($cases as $label => [$current, $form, $expected]) {
+            [$admin, $settings] = $this->harness($current, ['core_url' => 'https://core.example', 'channel_code' => '42'] + $form);
+            $saved = [];
+            $settings->expects($this->once())->method('set')->willReturnCallback(static function ($key, $value) use (&$saved) {
+                $saved = $value;
+            });
+            $this->fetchPage($admin, $settings);
+            $this->assertSame($expected, $saved['staff_block'] ?? null, $label);
+        }
+    }
+
+    public function testSettingsPageOffersTheStaffBlockSwitchOffByDefault(): void
+    {
+        [$admin, $settings] = $this->harness([]);
+        $this->fetchPage($admin, $settings);
+        $this->assertFalse($this->assigned['coresync']['staff_block']);
+
+        [$admin, $settings] = $this->harness(['staff_block' => 1]);
+        $this->fetchPage($admin, $settings);
+        $this->assertTrue($this->assigned['coresync']['staff_block']);
+
+        $template = (string) file_get_contents(dirname(__DIR__, 4) . '/Okay/Modules/Format/CoreSync/Backend/design/html/coresync.tpl');
+        $this->assertStringContainsString('name="settings[staff_block]"', $template);
+        $this->assertStringContainsString('<input type="hidden" name="settings[staff_block]" value="0">', $template);
+        $this->assertMatchesRegularExpression('~name="settings\[staff_block\]" value="1" \{if \$coresync\.staff_block\}checked\{/if\}~', $template);
+    }
+
     // ------------------------------------------------------------------
     // D. Успешное сохранение — симметрия с message_error
     // ------------------------------------------------------------------
