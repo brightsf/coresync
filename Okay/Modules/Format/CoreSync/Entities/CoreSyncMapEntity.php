@@ -95,6 +95,28 @@ class CoreSyncMapEntity extends Entity
         );
     }
 
+    /**
+     * @param mixed $entity Okay Entity
+     * @param array<int, int> $ids
+     * @return array<int, int> id из списка, чьи строки есть в таблице сущности; ошибка БД бросает исключение
+     */
+    public function existingEntityIdsChecked($entity, array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $select = $this->queryFactory->newSelect();
+        $select->from($entity::getTable())
+            ->cols(['id'])
+            ->where('id IN (:ids)')
+            ->bindValue('ids', array_map('intval', $ids));
+
+        return array_map('intval', array_column(
+            $this->checkedResults($select, 'CoreSync apply: БД недоступна при проверке удалённых строк витрины'),
+            'id'
+        ));
+    }
+
     /** @return array<int, object> Checked, indexed-prefix read of one product's v5 link ledger. */
     public function findFeatureLinksForProductChecked(int $productId): array
     {

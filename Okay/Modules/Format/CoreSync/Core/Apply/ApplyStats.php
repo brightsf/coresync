@@ -65,6 +65,13 @@ class ApplyStats
     public $variantInventoryIssuesCount = 0;
     public $variantInventoryIssuesSamples = [];
 
+    /** @var int товары снимка, чья карточка удалена на витрине: пропущены, не созданы заново */
+    public $deletedLocalProducts = 0;
+    /** @var int варианты снимка, удалённые на витрине: пропущены, не созданы заново */
+    public $deletedLocalVariants = 0;
+    /** @var list<array{type: string, external_id: string}> */
+    public $deletedLocalSamples = [];
+
     public $textFieldsOmittedCount = 0;
     public $textFieldsOmittedSamples = [];
 
@@ -166,6 +173,10 @@ class ApplyStats
                 ? ['category_images_exhausted_skipped' => $this->categoryImagesExhaustedSkipped] : [])
             + ($this->variantInventoryIssuesCount > 0 ? ['variant_inventory_issues' => [
             'count' => $this->variantInventoryIssuesCount, 'samples' => $this->variantInventoryIssuesSamples,
+        ]] : []) + ($this->deletedLocalProducts + $this->deletedLocalVariants > 0 ? ['skipped_deleted_local' => [
+            'products' => $this->deletedLocalProducts,
+            'variants' => $this->deletedLocalVariants,
+            'samples'  => $this->deletedLocalSamples,
         ]] : []) + ($this->textFieldsOmittedCount > 0 ? ['text_fields_omitted' => [
             'count' => $this->textFieldsOmittedCount, 'samples' => $this->textFieldsOmittedSamples,
         ]] : []) + ($this->variantOldPrice ? [
@@ -174,6 +185,18 @@ class ApplyStats
         ] : []) + ($this->filterSeo !== null ? [Contract::MANIFEST_FILTER_SEO_KEY => $this->filterSeo] : [])
             + ($this->categoryFeatureSettings !== null
                 ? [Contract::MANIFEST_CATEGORY_FEATURE_SETTINGS_KEY => $this->categoryFeatureSettings] : []);
+    }
+
+    public function recordDeletedLocalTarget(string $entityType, string $externalId): void
+    {
+        if ($entityType === Contract::ENTITY_PRODUCT) {
+            $this->deletedLocalProducts++;
+        } else {
+            $this->deletedLocalVariants++;
+        }
+        if (count($this->deletedLocalSamples) < 20) {
+            $this->deletedLocalSamples[] = ['type' => $entityType, 'external_id' => $externalId];
+        }
     }
 
     /**

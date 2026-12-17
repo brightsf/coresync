@@ -814,6 +814,23 @@ class MapGateway
     }
 
     /**
+     * Какие из id есть в таблице сущности. Читается только id, мимо штатного find(): его фильтры,
+     * лимиты и расширения других модулей не должны выдать существующую строку за удалённую.
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @param array<int, int> $ids
+     * @return array<int, int>
+     */
+    public function existingEntityIds($entity, array $ids): array
+    {
+        if (method_exists($this->map, 'existingEntityIdsChecked')) {
+            return $this->map->existingEntityIdsChecked($entity, $ids);
+        }
+
+        return array_map('intval', array_column($entity->find(['id' => $ids]), 'id'));
+    }
+
+    /**
      * @param array<string, mixed> $filter
      * @return array<int, object>
      */

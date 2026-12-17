@@ -210,6 +210,11 @@ class Applier
     private $categoryFeatureSite;
     private $featureValueAliasMerger;
     private $inventoryVariantProducts = [];
+    /** @var array<string, bool> external_id товаров карты, чей локальный товар удалён на витрине */
+    private $deletedProducts = [];
+    /** @var array<string, bool> external_id вариантов карты, чей локальный вариант удалён на витрине */
+    private $deletedVariants = [];
+    /** @var array<string, string> external_id варианта снимка => external_id его товара */
     private $snapshotVariantIds = [];
     /** @var bool манифест V5 full/price_stock несёт variant_old_price 1.0.0: строки вариантов могут нести old_price */
     private $variantOldPrice = false;
@@ -385,6 +390,9 @@ class Applier
                 $this->featureLifecycleLock->acquire();
                 $lifecycleLockHeld = true;
             }
+            $this->deletedProducts = $this->deletedLocalTargets($this->map, Contract::ENTITY_PRODUCT, $this->productsEntity);
+            $this->deletedVariants = $this->deletedLocalTargets($this->map, Contract::ENTITY_VARIANT, $this->variantsEntity);
+            $this->assertDeletedTargetsOwnership();
             $this->assertInventoryOwnership();
             $scopeKey = hash('sha256', $this->sourceInstance . '|' . $channelCode);
             $fences = $this->map->featureLifecycleFenceRows();
@@ -652,6 +660,7 @@ class Applier
             }
         }
         $map = new MapGateway($this->entityFactory->get(CoreSyncMapEntity::class));
+        $deleted = $this->deletedLocalTargets($map, Contract::ENTITY_PRODUCT, $this->entityFactory->get(ProductsEntity::class));
         $rows = [];
         $needed = [];
         foreach ($this->orderedFiles($manifest) as $file) {
@@ -663,9 +672,12 @@ class Applier
             if (!StagedSnapshotFile::matches($path, strtolower((string) ($spec['sha256'] ?? '')), $spec)) {
                 throw new ManifestException('Документы store: файл staging не совпадает с манифестом ' . $file['name']);
             }
-            $read = $this->reader->each($path, function (array $line) use ($documents, $map, $allLinked, &$rows, &$needed): void {
+            $read = $this->reader->each($path, function (array $line) use ($documents, $map, $deleted, $allLinked, &$rows, &$needed): void {
                 $list = $line['data']['documents'] ?? null;
                 $this->productV4Validator->validateStoreDocumentList($list, $documents);
+                if (isset($deleted[(string) ($line['external_id'] ?? '')])) {
+                    return; // карточка удалена на витрине: её документы не нужны
+                }
                 $row = $map->find(Contract::ENTITY_PRODUCT, (string) ($line['external_id'] ?? ''));
                 $localId = $row !== null ? (int) ($row->local_id ?? 0) : 0;
                 if ($localId < 1 && !$allLinked) {
@@ -933,7 +945,7 @@ class Applier
                     $data = (array) $validated['data'];
                     foreach ($data['variants'] as $variant) {
                         $variantExternal = (string) $variant['external_id'];
-                        $this->snapshotVariantIds[$variantExternal] = true;
+                        $this->snapshotVariantIds[$variantExternal] = $externalId;
                         if (!array_key_exists('inventory', $variant)) {
                             continue;
                         }
@@ -2535,6 +2547,9 @@ class Applier
         $read = $this->reader->each($path, function (array $line) use ($role): void {
             $external = (string) $line['external_id'];
             if ($role === Contract::ENTITY_PRODUCT) {
+                if (isset($this->deletedProducts[$external])) {
+                    return; // строка пропускалась, хеш карты остался от прежнего применения
+                }
                 $map = $this->map->find(Contract::ENTITY_PRODUCT, $external);
                 if ($map === null || (string) $map->applied_hash
                     !== $this->v5PolicyHash((string) $line['hash'])) {
@@ -3414,6 +3429,15 @@ class Applier
             return;
         }
         $seenProducts[] = $productExternal;
+        if ($this->skipDeletedLocalTargets($productExternal, (array) ($data['variants'] ?? []), $stats)) {
+            // Варианты в снимке есть, значит не пропавшие: связь могла указать на чужой живой вариант,
+            // обнулять его остаток нельзя.
+            foreach ((array) ($data['variants'] ?? []) as $variant) {
+                $seenVariants[] = (string) (((array) $variant)['external_id'] ?? '');
+            }
+
+            return;
+        }
         // Список документов несётся и в price_stock (product_documents_store, тот же список, что в full).
         if ($this->documentsMode === Contract::PRODUCT_DOCUMENTS_MODE_STORE && $this->mediaPreview === null
             && (int) ($productRow->local_id ?? 0) > 0) {
@@ -3439,6 +3463,9 @@ class Applier
                 continue;
             }
             $seenVariants[] = $variantExternal;
+            if (isset($this->deletedVariants[$variantExternal])) {
+                continue;
+            }
             // Ошибка old_price = ошибка строки: вариант не применяется (и не обнуляется как пропавший).
             $oldPrice = $this->variantOldPrice($variant, $variantExternal, $stats);
             if ($oldPrice === null) {
@@ -4511,6 +4538,9 @@ class Applier
      */
     private function applyProductLine(array $line, ApplyStats $stats): void
     {
+        if ($this->skipDeletedLocalTargets((string) $line['external_id'], (array) ($line['data']['variants'] ?? []), $stats)) {
+            return;
+        }
         if ($this->schemaMajor === 5) {
             foreach ($line['data']['feature_values'] ?? [] as $pair) {
                 $feature = (string) ($pair['feature_external_id'] ?? '');
@@ -4676,8 +4706,12 @@ class Applier
         $row = $this->map->find(Contract::ENTITY_PRODUCT, $externalId);
         // A price hold is an instruction for an existing local product/variant only.
         // Resolve the exact source identities even after the first bind completed.
-        if (in_array($this->schemaMajor, [4, 5], true) && $this->hasFullVariantPriceHold($data['variants'])) {
-            if (!$this->bindProductLineBySourceIdentity($externalId, $data, $stats)) {
+        // Удалённые на витрине варианты не применяются, сверять их личность не с чем.
+        $liveVariants = array_values(array_filter($data['variants'], function (array $variant): bool {
+            return !isset($this->deletedVariants[(string) $variant['external_id']]);
+        }));
+        if (in_array($this->schemaMajor, [4, 5], true) && $this->hasFullVariantPriceHold($liveVariants)) {
+            if (!$this->bindProductLineBySourceIdentity($externalId, ['variants' => $liveVariants] + $data, $stats)) {
                 $stats->errors++;
 
                 return;
@@ -5353,6 +5387,9 @@ class Applier
                 continue;
             }
             $snapshotIds[$variantExternal] = true;
+            if (isset($this->deletedVariants[$variantExternal])) {
+                continue;
+            }
             $oldPrice = $this->variantOldPrice($variant, $variantExternal, $stats);
             if ($oldPrice === null) {
                 $rejected = $this->map->find(Contract::ENTITY_VARIANT, $variantExternal);
@@ -5540,6 +5577,99 @@ class Applier
         return ['id'=>$localId, 'external_id'=>$physical->external_id];
     }
 
+    /**
+     * Связи карты, чья строка витрины удалена (например, оператор удалил карточку в админке сайта).
+     * Такой товар или вариант пропускается с записью в отчёт и не создаётся заново; остальной снимок
+     * применяется. Существующая строка другого товара сюда не попадает: её ловят проверки владения.
+     *
+     * @param mixed $entity
+     * @return array<string, bool>
+     */
+    private function deletedLocalTargets(MapGateway $map, string $entityType, $entity): array
+    {
+        $deleted = [];
+        foreach (array_chunk($map->allLocalIds($entityType), 500, true) as $chunk) {
+            $existing = array_fill_keys($map->existingEntityIds($entity, array_values($chunk)), true);
+            foreach ($chunk as $external => $localId) {
+                if ($localId > 0 && !isset($existing[$localId])) {
+                    $deleted[(string) $external] = true;
+                }
+            }
+        }
+
+        return $deleted;
+    }
+
+    /**
+     * Записывает в отчёт удалённые на витрине товар или варианты строки снимка.
+     *
+     * @param array<int, mixed> $variants
+     * @return bool товар удалён, строку не применять
+     */
+    private function skipDeletedLocalTargets(string $productExternal, array $variants, ApplyStats $stats): bool
+    {
+        if (isset($this->deletedProducts[$productExternal])) {
+            $stats->recordDeletedLocalTarget(Contract::ENTITY_PRODUCT, $productExternal);
+            $this->warning('CoreSync apply: товар ' . $productExternal . ' удалён на витрине, пропущен');
+
+            return true;
+        }
+        foreach ($variants as $variant) {
+            $variantExternal = (string) (((array) $variant)['external_id'] ?? '');
+            if (isset($this->deletedVariants[$variantExternal])) {
+                $stats->recordDeletedLocalTarget(Contract::ENTITY_VARIANT, $variantExternal);
+                $this->warning('CoreSync apply: вариант ' . $variantExternal . ' удалён на витрине, пропущен');
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Пропуск удалённого не должен прикрыть связь на чужой живой товар: одна из двух связей (товара
+     * или варианта) мертва, а вторая указывает на существующую строку другого товара. Такой обмен
+     * останавливается до первой записи, есть в строке inventory или нет.
+     */
+    private function assertDeletedTargetsOwnership(): void
+    {
+        if ($this->deletedProducts === [] && $this->deletedVariants === []) {
+            return;
+        }
+        $products = $this->map->allLocalIds(Contract::ENTITY_PRODUCT);
+        $productOwnerCounts = array_count_values($products);
+        $existingProducts = array_flip(array_diff_key($products, $this->deletedProducts));
+        $survivors = []; // живые варианты удалённых товаров
+        foreach ($this->map->allLocalIds(Contract::ENTITY_VARIANT) as $variantExternal => $localVariantId) {
+            $productExternal = $this->snapshotVariantIds[$variantExternal] ?? null;
+            if ($productExternal === null) {
+                continue;
+            }
+            if (isset($this->deletedProducts[$productExternal])) {
+                if (!isset($this->deletedVariants[$variantExternal])) {
+                    $survivors[$variantExternal] = $localVariantId;
+                }
+            } elseif (isset($this->deletedVariants[$variantExternal], $products[$productExternal])
+                && $productOwnerCounts[$products[$productExternal]] !== 1) {
+                throw new ManifestException('Variant mapping belongs to another product: ' . $variantExternal);
+            }
+        }
+        foreach (array_chunk($survivors, 500, true) as $chunk) {
+            $owners = array_column(
+                $this->map->findEntityRows($this->variantsEntity, ['id' => array_values($chunk)]),
+                'product_id',
+                'id'
+            );
+            foreach ($chunk as $variantExternal => $localVariantId) {
+                $owner = (int) ($owners[$localVariantId] ?? 0);
+                if ($owner !== $products[$this->snapshotVariantIds[$variantExternal]]
+                    && (isset($existingProducts[$owner])
+                        || $this->map->existingEntityIds($this->productsEntity, [$owner]) !== [])) {
+                    throw new ManifestException('Variant mapping belongs to another product: ' . $variantExternal);
+                }
+            }
+        }
+    }
+
     private function assertInventoryOwnership(): void
     {
         if ($this->inventoryVariantProducts === []) {
@@ -5556,6 +5686,12 @@ class Applier
                 'id'
             );
             foreach ($chunk as $variantExternal => $localVariantId) {
+                if (isset($this->deletedVariants[$variantExternal])) {
+                    if (!isset($products[$this->inventoryVariantProducts[$variantExternal]])) {
+                        throw new ManifestException('Variant inventory mapping belongs to another product: ' . $variantExternal);
+                    }
+                    continue; // владельца проверила assertDeletedTargetsOwnership()
+                }
                 if ($localOwnerCounts[$localVariantId] !== 1) {
                     throw new ManifestException('Variant inventory local mapping has multiple owners: ' . $variantExternal);
                 }
