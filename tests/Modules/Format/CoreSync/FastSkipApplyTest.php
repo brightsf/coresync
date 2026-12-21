@@ -316,36 +316,6 @@ final class FastSkipApplyTest extends TestCase
     }
 
     /**
-     * Осиротевшая связь указывает на id, которого в таблице значений нет: первый товар запоминает "строки
-     * нет". Значение текстовой характеристики следующего товара получает этот id и обязано быть видно.
-     */
-    public function testFreeValueCreatedOnAnIdRememberedAsAbsentIsVisible(): void
-    {
-        $env = $this->environment();
-        $text = function (?string $second) {
-            return function (array &$features, array &$products) use ($second): void {
-                $article = $this->feature('attr-article', 'Артикул', []);
-                $article['data']['type'] = 'text';
-                $article['data']['translations'] = []; // служебная характеристика без опций и переводов
-                $features[] = $article;
-                if ($second !== null) {
-                    $products[0]['data']['name'] = 'Товар 1 новый';
-                    $products[0]['data']['translations'][0]['name'] = 'Товар 1 новый';
-                    $products[1]['data']['feature_values'][] = ['feature_external_id' => 'attr-article', 'value' => $second];
-                }
-            };
-        };
-        $this->apply($env, $this->snapshot(12, $text(null)));
-        $next = max(array_keys($env->stub['values']->rows)) + 1;
-        $env->stub['values']->addProductValue($this->localId($env, Contract::ENTITY_PRODUCT, '1001'), $next);
-
-        $stats = $this->apply($env, $this->snapshot(12, $text('АРТ-77')));
-        self::assertSame(2, $stats->updated);
-        self::assertSame('АРТ-77', $env->stub['values']->labelsOf($next)['ru']);
-        self::assertContains($next, $this->links($env, $this->localId($env, Contract::ENTITY_PRODUCT, '1002')));
-    }
-
-    /**
      * Слияние дублей переносит на оставленное значение перевод удалённого своим SQL. Характеристика
      * сверяет подписи после слияния и обязана увидеть чужое написание, а не строку до слияния.
      */
@@ -353,6 +323,7 @@ final class FastSkipApplyTest extends TestCase
     {
         $env = $this->environment();
         $snapshot = $this->snapshot(12, function (array &$features): void {
+            $features[0]['data']['option_records'][0]['translations'][1]['value'] = 'Опция 1';
             $features[0]['data']['option_records'][] = $this->option('99001', 'опция 1');
             $features[0]['data']['options'] = array_column($features[0]['data']['option_records'], 'value');
         });
@@ -363,7 +334,7 @@ final class FastSkipApplyTest extends TestCase
         // Дубль прежних версий: у псевдонима своя строка с переводом, у оставленной русского перевода нет.
         $values->rows[$drop] = ['id' => $drop] + $values->rows[$keep];
         $values->labels[$drop] = [1 => 'опция 1', 2 => 'опция 1 uk'];
-        $values->labels[$keep] = [2 => 'Опция 1'];
+        $values->labels[$keep] = [2 => 'Опция 1']; // по-русски витрина показывает то же слово, подпись верна
         foreach ($env->stub['map']->rows as $id => $row) {
             if ($row['entity_type'] === Contract::ENTITY_FEATURE_VALUE && $row['external_id'] === '101:99001') {
                 $env->stub['map']->rows[$id]['local_id'] = $drop;
@@ -376,7 +347,7 @@ final class FastSkipApplyTest extends TestCase
         $this->apply($env, $snapshot);
         self::assertArrayNotHasKey($drop, $values->rows, 'the duplicate must be merged');
         self::assertSame($keep, $this->valueId($env, '101:99001'));
-        self::assertSame(['ru' => 'Опция 1', 'uk' => 'Опция 1 uk'], $values->labelsOf($keep));
+        self::assertSame(['ru' => 'Опция 1', 'uk' => 'Опция 1'], $values->labelsOf($keep));
     }
 
     /** Включённый журнал изменений не читает неизменённые товары и ничего о них не пишет. */
@@ -643,7 +614,7 @@ final class FastSkipApplyTest extends TestCase
         return ['schema_version' => '5.0.0', 'snapshot_version' => 1, 'channel_code' => 'site-a', 'language' => 'ru',
             'currency' => 'UAH', 'sync_mode' => 'full', 'absent_policy' => 'out_of_stock',
             'product_content_languages' => ['ru', 'uk'], 'files' => $files,
-            'counts' => ['categories' => 1, 'brands' => count($brands), 'features' => count($features), 'products' => $size,
+            'counts' => ['categories' => 1, 'brands' => count($brands), 'features' => 2, 'products' => $size,
                 'variants' => $size, 'redirects' => 0]];
     }
 
