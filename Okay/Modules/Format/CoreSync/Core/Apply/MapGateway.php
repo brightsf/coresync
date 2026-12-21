@@ -28,6 +28,40 @@ class MapGateway
     /** @var array<string, array<string, int>> кэш external_id → local_id по типу (для FK-разрешения) */
     private $localIdCache = [];
 
+    /**
+     * Типы, чьи строки applier читает на каждую строку снимка. Журнал связей (feature_link) и служебные
+     * метки сюда не входят: их состояние решает владение и всегда читается из базы.
+     */
+    const CACHED_TYPES = [
+        Contract::ENTITY_CATEGORY => true,
+        Contract::ENTITY_BRAND => true,
+        Contract::ENTITY_FEATURE => true,
+        Contract::ENTITY_FEATURE_VALUE => true,
+        Contract::ENTITY_PRODUCT => true,
+        Contract::ENTITY_VARIANT => true,
+    ];
+
+    /** Сколько id уходит в один запрос сущности. */
+    const ENTITY_BATCH = 500;
+
+    /** @var bool кеш чтений включён (только внутри apply(), после замка каталога) */
+    private $readCache = false;
+
+    /** @var bool чтения идут мимо кеша: решение принимается под замком транзакции */
+    private $directReads = false;
+
+    /** @var Languages|null язык чтения сущностей: у кешированных строк он часть ключа */
+    private $languages;
+
+    /** @var array<string, MapRowCache> тип => строки карты */
+    private $mapRows = [];
+
+    /** @var array<string, array<int, array<int, array<int, object>>>> класс => язык => id => строки find() */
+    private $entityRows = [];
+
+    /** @var array<string, array<int, array<int, object>>> класс => язык => все строки find() без фильтра */
+    private $entityLists = [];
+
     /** @var bool|null completed-маркер, прочитанный один раз на lifetime gateway (= один apply) */
     private $bindCompletedCache;
 
@@ -40,11 +74,107 @@ class MapGateway
     }
 
     /**
-     * Строка карты для (type, external_id) или null.
+     * Включить кеш чтений на один apply(). Без него каждое чтение = запрос: так работают тик картинок,
+     * хранилище документов и всё, что читает карту точечно.
+     */
+    public function enableReadCache(?Languages $languages): void
+    {
+        $this->dropReadCache();
+        $this->languages = $languages;
+        $this->readCache = true;
+    }
+
+    public function disableReadCache(): void
+    {
+        $this->dropReadCache();
+        $this->readCache = false;
+    }
+
+    /**
+     * Выполнить работу, читая базу напрямую: под блокировкой строк решение принимается по тому, что
+     * заблокировано. Записи внутри сбрасывают кеш как обычно, исключение (откат) сбрасывает его целиком.
+     */
+    public function withDirectReads(callable $work): void
+    {
+        $previous = $this->directReads;
+        $this->directReads = true;
+        try {
+            $work();
+        } catch (\Throwable $e) {
+            $this->clearLocalIdCache();
+            throw $e;
+        } finally {
+            $this->directReads = $previous;
+        }
+    }
+
+    private function dropReadCache(): void
+    {
+        $this->mapRows = [];
+        $this->entityRows = [];
+        $this->entityLists = [];
+    }
+
+    /**
+     * Строка карты для (type, external_id) или null. Для проверки после записи не годится: ей нужен
+     * {@see findStored()}.
      *
      * @return object|null
      */
     public function find(string $entityType, string $externalId)
+    {
+        $cache = $this->mapCache($entityType);
+        if ($cache === null) {
+            return $this->findStored($entityType, $externalId);
+        }
+        if ($cache->isStale($externalId)) {
+            $cache->refresh($externalId, $this->findStored($entityType, $externalId));
+        }
+        $row = $cache->get($externalId);
+        if ($row !== null || $cache->provesAbsent($externalId)) {
+            return $row;
+        }
+
+        return $this->findStored($entityType, $externalId);
+    }
+
+    /** Строки типа, прочитанные одним запросом; null = читать по одной (кеш выключен или тип не кешируется). */
+    private function mapCache(string $entityType): ?MapRowCache
+    {
+        if (!$this->readCache || $this->directReads || !isset(self::CACHED_TYPES[$entityType])) {
+            return null;
+        }
+        if (!isset($this->mapRows[$entityType])) {
+            $this->mapRows[$entityType] = new MapRowCache($this->findRows(['entity_type' => $entityType]));
+        }
+
+        return $this->mapRows[$entityType];
+    }
+
+    /** Изменённая строка могла прийти на любой local_id: обратный поиск сначала перечитывает все изменённые. */
+    private function refreshed(MapRowCache $cache, string $entityType): MapRowCache
+    {
+        foreach ($cache->staleKeys() as $externalId) {
+            $cache->refresh($externalId, $this->findStored($entityType, $externalId));
+        }
+
+        return $cache;
+    }
+
+    /** Сброс строки до записи: и удачная, и прерванная запись оставляют её перечитываемой. */
+    private function forgetRow(string $entityType, string $externalId): void
+    {
+        if (isset($this->mapRows[$entityType])) {
+            $this->mapRows[$entityType]->forget($externalId);
+        }
+    }
+
+    /**
+     * Строка карты из базы, мимо кеша.
+     *
+     * @return object|null
+     */
+    private function findStored(string $entityType, string $externalId)
     {
         $filter = ['entity_type' => $entityType, 'external_id' => (string) $externalId];
         $row = method_exists($this->map, 'findOneChecked')
@@ -93,10 +223,11 @@ class MapGateway
         if ($type === '' || $externalId === '' || $id < 1) {
             throw new CoreSyncException('CoreSync apply: invalid map deletion target');
         }
+        $this->forgetRow($type, $externalId);
         $result = $this->checkedEntityWrite($this->map, function () use ($id) {
             return $this->map->delete($id);
         }, 'map delete');
-        if ($result === false || $this->find($type, $externalId) !== null) {
+        if ($result === false || $this->findStored($type, $externalId) !== null) {
             throw new CoreSyncException('CoreSync apply: map delete failed or readback mismatch');
         }
         unset($this->localIdCache[$type][$externalId]);
@@ -169,6 +300,7 @@ class MapGateway
 
     public function recordCreate(string $entityType, string $externalId, int $localId, string $hash, ?string $imageState = null): void
     {
+        $this->forgetRow($entityType, (string) $externalId);
         $this->map->add([
             'entity_type'  => $entityType,
             'external_id'  => (string) $externalId,
@@ -186,6 +318,7 @@ class MapGateway
         string $hash,
         ?string $imageState = null
     ): void {
+        $this->forgetRow($entityType, (string) $externalId);
         $result = $this->checkedEntityWrite(
             $this->map,
             function () use ($entityType, $externalId, $localId, $hash, $imageState) {
@@ -202,7 +335,7 @@ class MapGateway
         if ($result === false || (int) $result < 1) {
             throw new CoreSyncException('CoreSync apply: map create failed');
         }
-        $saved = $this->find($entityType, (string) $externalId);
+        $saved = $this->findStored($entityType, (string) $externalId);
         if ($saved === null
             || (int) ($saved->local_id ?? 0) !== $localId
             || (string) ($saved->applied_hash ?? '') !== $hash) {
@@ -218,13 +351,14 @@ class MapGateway
      */
     public function reserveProduct(string $externalId): object
     {
-        $existing = $this->find(Contract::ENTITY_PRODUCT, $externalId);
+        $existing = $this->findStored(Contract::ENTITY_PRODUCT, $externalId);
         if ($existing !== null) {
             $this->assertProductCheckpoint($existing, $externalId, null, null);
 
             return $existing;
         }
 
+        $this->forgetRow(Contract::ENTITY_PRODUCT, $externalId);
         $id = $this->checkedEntityWrite($this->map, function () use ($externalId) {
             return $this->map->add([
                 'entity_type' => Contract::ENTITY_PRODUCT,
@@ -238,7 +372,7 @@ class MapGateway
             throw new CoreSyncException('CoreSync apply: не удалось зарезервировать product map');
         }
 
-        $reserved = $this->find(Contract::ENTITY_PRODUCT, $externalId);
+        $reserved = $this->findStored(Contract::ENTITY_PRODUCT, $externalId);
         if ($reserved === null) {
             throw new CoreSyncException('CoreSync apply: reservation product map не читается после записи');
         }
@@ -253,6 +387,7 @@ class MapGateway
         if ($localId < 1) {
             throw new CoreSyncException('CoreSync apply: product reservation получил некорректный local_id');
         }
+        $this->forgetRow(Contract::ENTITY_PRODUCT, $externalId);
         $result = $this->checkedEntityWrite($this->map, function () use ($reservation, $localId, $imageState) {
             return $this->map->update($reservation->id, [
                 'local_id' => $localId,
@@ -264,7 +399,7 @@ class MapGateway
             throw new CoreSyncException('CoreSync apply: не удалось прикрепить product reservation');
         }
 
-        $attached = $this->find(Contract::ENTITY_PRODUCT, $externalId);
+        $attached = $this->findStored(Contract::ENTITY_PRODUCT, $externalId);
         if ($attached === null) {
             throw new CoreSyncException('CoreSync apply: product reservation не читается после attach');
         }
@@ -282,6 +417,7 @@ class MapGateway
         string $hash,
         ?string $imageState
     ): object {
+        $this->forgetRow(Contract::ENTITY_PRODUCT, $externalId);
         $result = $this->checkedEntityWrite(
             $this->map,
             function () use ($checkpoint, $localId, $hash, $imageState) {
@@ -297,7 +433,7 @@ class MapGateway
             throw new CoreSyncException('CoreSync apply: не удалось финализировать product map');
         }
 
-        $final = $this->find(Contract::ENTITY_PRODUCT, $externalId);
+        $final = $this->findStored(Contract::ENTITY_PRODUCT, $externalId);
         if ($final === null) {
             throw new CoreSyncException('CoreSync apply: product map не читается после finalize');
         }
@@ -307,8 +443,12 @@ class MapGateway
         return $final;
     }
 
-    /** A rolled-back native repair must not leave redirected IDs in this run's cache. */
-    public function clearLocalIdCache(): void { $this->localIdCache = []; }
+    /** A rolled-back native repair must not leave redirected IDs or rows read inside it in this run's cache. */
+    public function clearLocalIdCache(): void
+    {
+        $this->localIdCache = [];
+        $this->dropReadCache();
+    }
 
     /** Returns a diagnostic before a long source string could be silently truncated. */
     public function stringLengthError($entity, string $field, string $value): ?string
@@ -360,6 +500,7 @@ class MapGateway
             throw new CoreSyncException('CoreSync apply: add failed for ' . $label);
         }
         $localId = (int) $localId;
+        $this->forgetEntity($entity, $localId);
         $this->assertEntityFields($entity, $localId, $fields, $label);
 
         return $localId;
@@ -368,6 +509,7 @@ class MapGateway
     /** @param mixed $entity */
     public function updateEntityChecked($entity, int $localId, array $fields, string $label): void
     {
+        $this->forgetEntity($entity, $localId);
         $result = $this->checkedEntityWrite($entity, static function () use ($entity, $localId, $fields) {
             return $entity->update($localId, $fields);
         }, $label . ' update');
@@ -550,6 +692,7 @@ class MapGateway
         $existing = $this->find($entityType, (string) $externalId);
         if ($existing !== null) {
             if ((int) $existing->local_id !== $localId) {
+                $this->forgetRow($entityType, (string) $externalId);
                 $this->map->update($existing->id, ['local_id' => $localId]);
             }
             $this->localIdCache[$entityType][(string) $externalId] = $localId;
@@ -557,6 +700,7 @@ class MapGateway
             return;
         }
 
+        $this->forgetRow($entityType, (string) $externalId);
         $this->map->add([
             'entity_type'  => $entityType,
             'external_id'  => (string) $externalId,
@@ -682,6 +826,11 @@ class MapGateway
      */
     public function findByLocalId(string $entityType, int $localId): array
     {
+        $cache = $this->mapCache($entityType);
+        if ($cache !== null) {
+            return $this->refreshed($cache, $entityType)->byLocalId($localId);
+        }
+
         return $this->findRows(['entity_type' => $entityType, 'local_id' => $localId]);
     }
 
@@ -692,6 +841,7 @@ class MapGateway
      */
     public function setHash($row, string $hash): void
     {
+        $this->forgetRow((string) ($row->entity_type ?? ''), (string) ($row->external_id ?? ''));
         $this->map->update($row->id, ['applied_hash' => $hash]);
     }
 
@@ -702,6 +852,7 @@ class MapGateway
     {
         $row = $this->find(Contract::ENTITY_PRODUCT, $productExternalId);
         if ($row !== null) {
+            $this->forgetRow(Contract::ENTITY_PRODUCT, $productExternalId);
             $this->map->update($row->id, ['image_state' => $state]);
         }
     }
@@ -711,6 +862,7 @@ class MapGateway
      */
     public function recordUpdate($row, int $localId, string $hash, ?string $imageState = null): void
     {
+        $this->forgetRow((string) $row->entity_type, (string) $row->external_id);
         $this->map->update($row->id, [
             'local_id'     => $localId,
             'applied_hash' => $hash,
@@ -725,6 +877,7 @@ class MapGateway
         string $hash,
         ?string $imageState = null
     ): void {
+        $this->forgetRow((string) $row->entity_type, (string) $row->external_id);
         $result = $this->checkedEntityWrite(
             $this->map,
             function () use ($row, $localId, $hash, $imageState) {
@@ -739,7 +892,7 @@ class MapGateway
         if ($result === false) {
             throw new CoreSyncException('CoreSync apply: map update failed');
         }
-        $saved = $this->find((string) $row->entity_type, (string) $row->external_id);
+        $saved = $this->findStored((string) $row->entity_type, (string) $row->external_id);
         if ($saved === null
             || (int) ($saved->local_id ?? 0) !== $localId
             || (string) ($saved->applied_hash ?? '') !== $hash) {
@@ -774,7 +927,9 @@ class MapGateway
     public function allLocalIds(string $entityType): array
     {
         $out = [];
-        foreach ($this->findRows(['entity_type' => $entityType]) as $row) {
+        $cache = $this->mapCache($entityType);
+        $rows = $cache !== null ? $this->refreshed($cache, $entityType)->all() : $this->findRows(['entity_type' => $entityType]);
+        foreach ($rows as $row) {
             if ($row->local_id !== null) {
                 $out[(string) $row->external_id] = (int) $row->local_id;
             }
@@ -811,6 +966,167 @@ class MapGateway
         }
 
         return $entity->find($filter);
+    }
+
+    /**
+     * Строка сущности по id из кеша прогона. Только для решений до записи: проверка записанного читает
+     * {@see findEntityOne()}. Без кеша это то же чтение одной строки.
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @return object|false
+     */
+    public function cachedEntityOne($entity, int $id)
+    {
+        $language = $this->entityCacheLanguage();
+        if ($language === null) {
+            return $this->findEntityOne($entity, ['id' => $id]);
+        }
+        $rows = $this->cachedEntityRows($entity, $id);
+
+        return $rows === [] ? false : reset($rows);
+    }
+
+    /**
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @return array<int, object>
+     */
+    public function cachedEntityRows($entity, int $id): array
+    {
+        $language = $this->entityCacheLanguage();
+        if ($language === null) {
+            return $this->findEntityRows($entity, ['id' => $id]);
+        }
+        $class = get_class($entity);
+        if (!isset($this->entityRows[$class][$language][$id])) {
+            $this->entityRows[$class][$language][$id] = array_values($this->findEntityRows($entity, ['id' => $id]));
+        }
+
+        return $this->entityRows[$class][$language][$id];
+    }
+
+    /**
+     * Прочитать строки, которые сейчас понадобятся, пачкой на текущем языке. Без кеша ничего не делает.
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @param array<int, int> $ids
+     */
+    public function prefetchEntityRows($entity, array $ids): void
+    {
+        $language = $this->entityCacheLanguage();
+        if ($language === null) {
+            return;
+        }
+        $class = get_class($entity);
+        $missing = [];
+        foreach ($ids as $id) {
+            if ((int) $id > 0 && !isset($this->entityRows[$class][$language][(int) $id])) {
+                $missing[(int) $id] = (int) $id;
+            }
+        }
+        foreach (array_chunk($missing, self::ENTITY_BATCH) as $chunk) {
+            $found = $this->findEntityRowsByIds($entity, $chunk);
+            foreach ($chunk as $id) {
+                $this->entityRows[$class][$language][$id] = $found[$id] ?? [];
+            }
+        }
+    }
+
+    /**
+     * Запомнить уже прочитанные строки. Выборка обязана быть полной по каждому id в ней (фильтр по
+     * родителю, без лимита), язык текущий.
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @param array<int, object> $rows
+     */
+    public function rememberEntityRows($entity, array $rows): void
+    {
+        $language = $this->entityCacheLanguage();
+        if ($language === null) {
+            return;
+        }
+        foreach ($this->groupById($rows) as $id => $group) {
+            $this->entityRows[get_class($entity)][$language][$id] = $group;
+        }
+    }
+
+    /**
+     * Все строки сущности (find() без фильтра) из кеша прогона, до первой записи в неё.
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @return array<int, object>
+     */
+    public function cachedEntityList($entity): array
+    {
+        $language = $this->entityCacheLanguage();
+        if ($language === null) {
+            return $this->findEntityRows($entity, []);
+        }
+        $class = get_class($entity);
+        if (!isset($this->entityLists[$class][$language])) {
+            $this->entityLists[$class][$language] = $this->findEntityRows($entity, []);
+        }
+
+        return $this->entityLists[$class][$language];
+    }
+
+    /**
+     * Сущность записана: строка id (или все строки) перечитывается на каждом языке, потому что запись на
+     * основном языке меняет и значение без перевода. Зовётся и для записей мимо updateEntityChecked().
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     */
+    public function forgetEntity($entity, ?int $id = null): void
+    {
+        $class = get_class($entity);
+        unset($this->entityLists[$class]);
+        if ($id === null) {
+            unset($this->entityRows[$class]);
+
+            return;
+        }
+        foreach (array_keys($this->entityRows[$class] ?? []) as $language) {
+            unset($this->entityRows[$class][$language][$id]);
+        }
+    }
+
+    /** Язык ключа кеша сущностей; null = читать базу. */
+    private function entityCacheLanguage(): ?int
+    {
+        return $this->readCache && !$this->directReads && $this->languages !== null
+            ? (int) $this->languages->getLangId() : null;
+    }
+
+    /**
+     * Штатный find() сущности по списку id. Лимит выборки снимается явно: список длиннее страницы Okay.
+     *
+     * @param mixed $entity Okay Entity или тестовый стаб
+     * @param array<int, int> $ids
+     * @return array<int, array<int, object>> id => строки в порядке выборки
+     */
+    public function findEntityRowsByIds($entity, array $ids): array
+    {
+        if ($ids === []) {
+            return []; // пустой фильтр Okay пропускает и отдаёт всю таблицу
+        }
+        if (method_exists($entity, 'noLimit')) {
+            $entity->noLimit();
+        }
+
+        return $this->groupById($this->findEntityRows($entity, ['id' => array_values($ids)]));
+    }
+
+    /**
+     * @param array<int, object> $rows
+     * @return array<int, array<int, object>>
+     */
+    private function groupById(array $rows): array
+    {
+        $groups = [];
+        foreach ($rows as $row) {
+            $groups[(int) $row->id][] = $row;
+        }
+
+        return $groups;
     }
 
     /**
