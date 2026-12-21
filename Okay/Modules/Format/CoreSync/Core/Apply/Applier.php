@@ -170,6 +170,8 @@ class Applier
     // Резолвятся в boot() (на прогон).
     /** @var MapGateway */
     private $map;
+    /** @var EntityWindowReader|null товары карты для проверки неизменённых строк, живёт один apply() */
+    private $mappedProducts;
     /** @var CategoriesEntity */
     private $categoriesEntity;
     /** @var BrandsEntity */
@@ -5147,18 +5149,21 @@ class Applier
             throw new ManifestException('v5 feature-link adoption transaction service unavailable');
         }
         $committed = new ApplyStats();
-        $this->featureLinkAdoptionTransaction->run($localId, $adoptions,
-            function () use ($externalId, $localId, $featureValues, $adoptions, $committed): void {
-                $adopter = new FeatureLinkAdopter($this->map, $this->featuresValuesEntity);
-                foreach ($adoptions as $adoption) {
-                    if ($adoption['local_product_id'] !== $localId) {
-                        throw new ManifestException('v5 feature-link adoption local product drift: ' . $externalId);
-                    }
-                    $this->assertReviewedFeatureLinkAdoption($adopter, $adoption);
-                    if ($adopter->adopt($adoption)) { ++$committed->featureLinksAdopted; }
+        $adopt = function () use ($externalId, $localId, $featureValues, $adoptions, $committed): void {
+            $adopter = new FeatureLinkAdopter($this->map, $this->featuresValuesEntity);
+            foreach ($adoptions as $adoption) {
+                if ($adoption['local_product_id'] !== $localId) {
+                    throw new ManifestException('v5 feature-link adoption local product drift: ' . $externalId);
                 }
-                $this->reconcileProductFeatureValues($localId, $featureValues, $committed);
-            });
+                $this->assertReviewedFeatureLinkAdoption($adopter, $adoption);
+                if ($adopter->adopt($adoption)) { ++$committed->featureLinksAdopted; }
+            }
+            $this->reconcileProductFeatureValues($localId, $featureValues, $committed);
+        };
+        // Строки значений, связей и карты товара заблокированы транзакцией: решение только по ним.
+        $this->map->withDirectReads(function () use ($localId, $adoptions, $adopt): void {
+            $this->featureLinkAdoptionTransaction->run($localId, $adoptions, $adopt);
+        });
         $stats->featureLinksAdopted += $committed->featureLinksAdopted;
         $stats->featureLinksAdded += $committed->featureLinksAdded;
         $stats->featureLinksRemoved += $committed->featureLinksRemoved;
@@ -5277,9 +5282,6 @@ class Applier
      * insertId): строку успел закоммитить конкурирующий прогон (HTTP против CLI, долг
      * D-CORESYNC-LOCK-PRIVATE-TMP-NOT-SHARED) — повторяем lookup вместо второй вставки.
      */
-    /** @var EntityWindowReader|null товары карты для проверки неизменённых строк, живёт один apply() */
-    private $mappedProducts;
-
     /** Cached per feature/language; URL collisions never imply equal values. */
     private $featureValueIdentityRows = [];
     private $featureValueIdentityIndexes = [];

@@ -4,11 +4,21 @@ declare(strict_types=1);
 
 namespace Tests\Modules\Format\CoreSync;
 
+use Aura\Sql\ExtendedPdo;
+use Okay\Core\Config;
+use Okay\Core\Database;
 use Okay\Core\Languages;
+use Okay\Core\QueryFactory;
+use Okay\Core\QueryFactory\Select;
+use Okay\Modules\Format\CoreSync\Core\Apply\Applier;
+use Okay\Modules\Format\CoreSync\Core\Apply\ApplyStats;
 use Okay\Modules\Format\CoreSync\Core\Apply\EntityWindowReader;
+use Okay\Modules\Format\CoreSync\Core\Apply\FeatureLinkAdoptionTransaction;
 use Okay\Modules\Format\CoreSync\Core\Apply\MapGateway;
+use Okay\Modules\Format\CoreSync\Core\Apply\V5AdoptionPlan;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
+use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
 use PHPUnit\Framework\TestCase;
 use Tests\Modules\Format\CoreSync\Support\LocalizedFeatureValuesStub;
 use Tests\Modules\Format\CoreSync\Support\MapEntityStub;
@@ -263,6 +273,56 @@ final class MapReadCacheTest extends TestCase
         self::assertSame('Б', $this->gateway->cachedEntityOne($this->values, 500)->value);
     }
 
+    /** Усыновление связи: карта, изменившаяся до замка, видна решению, хотя тип уже прочитан пачкой. */
+    public function testLinkAdoptionDecidesByTheLockedRowsNotByTheCache(): void
+    {
+        $this->seedMap(Contract::ENTITY_PRODUCT, 'p1', 50, 'h');
+        $this->seedMap(Contract::ENTITY_FEATURE, '7', 7, 'h');
+        $this->seedMap(Contract::ENTITY_FEATURE_VALUE, '7:1', 500, 'h');
+        $this->valueRows->seed(500, 7, 'a', ['ru' => 'А', 'uk' => 'А']);
+        $this->valueRows->addProductValue(50, 500);
+        self::assertNotNull($this->gateway->find(Contract::ENTITY_FEATURE_VALUE, '7:1'));
+
+        $rows = $this->rows;
+        $pdo = $this->createMock(ExtendedPdo::class);
+        $pdo->method('fetchPairs')->willReturn(array_fill_keys(['ok_products', 'ok_products_features_values',
+            'ok_features_values', 'ok_lang_features_values', 'ok_format__coresync_map'], 'InnoDB'));
+        $pdo->method('beginTransaction')->willReturnCallback(static function () use ($rows): bool {
+            $rows->rows[3]['local_id'] = 501;
+
+            return true;
+        });
+        $config = $this->createMock(Config::class);
+        $config->method('get')->willReturn('ok_');
+        $database = $this->createMock(Database::class);
+        $database->method('query')->willReturn(true);
+        $queries = $this->createMock(QueryFactory::class);
+        $select = $this->createMock(Select::class);
+        foreach (['cols', 'from', 'where', 'forUpdate', 'bindValue', 'bindValues'] as $method) {
+            $select->method($method)->willReturnSelf();
+        }
+        $queries->method('newSelect')->willReturn($select);
+        $plan = (new \ReflectionClass(V5AdoptionPlan::class))->newInstanceWithoutConstructor();
+        $this->set($plan, 'featureLinkAdoptions', ['p1' => [['product_external_id' => 'p1', 'local_product_id' => 50,
+            'option_key' => '7:1', 'local_value_id' => 500]]]);
+        $applier = (new \ReflectionClass(Applier::class))->newInstanceWithoutConstructor();
+        foreach (['schemaMajor' => 5, 'v5AdoptionPlan' => $plan, 'map' => $this->gateway,
+            'featuresValuesEntity' => $this->values,
+            'featureLinkAdoptionTransaction' => new FeatureLinkAdoptionTransaction($pdo, $database, $queries, $config),
+        ] as $name => $value) {
+            $this->set($applier, $name, $value);
+        }
+        $reconcile = new \ReflectionMethod(Applier::class, 'reconcileWithReviewedFeatureLinkAdoptions');
+        $reconcile->setAccessible(true);
+        try {
+            $reconcile->invoke($applier, 'p1', 50, [], new ApplyStats());
+            self::fail('drift seen under the lock must stop the adoption');
+        } catch (ManifestException $e) {
+            self::assertStringContainsString('exact physical proof missing', $e->getMessage());
+        }
+        self::assertSame(501, (int) $this->gateway->find(Contract::ENTITY_FEATURE_VALUE, '7:1')->local_id);
+    }
+
     public function testFeatureValuesAreReadInBatchesPerLanguage(): void
     {
         $ids = range(1, 1200);
@@ -369,6 +429,13 @@ final class MapReadCacheTest extends TestCase
         $this->valueRows->labels[4][1] = 'новое';
         $reader->forget();
         self::assertSame('новое', $reader->take(4)->value);
+    }
+
+    private function set(object $target, string $name, $value): void
+    {
+        $property = new \ReflectionProperty($target, $name);
+        $property->setAccessible(true);
+        $property->setValue($target, $value);
     }
 
     private function seedMap(string $type, string $externalId, int $localId, ?string $hash): void

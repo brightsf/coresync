@@ -188,6 +188,20 @@ final class FastSkipApplyTest extends TestCase
             $this->links($env, $this->localId($env, Contract::ENTITY_PRODUCT, '1007')));
     }
 
+    /** Список брендов сбрасывается созданием бренда: следующая строка с тем же адресом видит чужую метку. */
+    public function testBrandCreatedInThisRunIsVisibleToTheNextBrandLine(): void
+    {
+        $env = $this->environment();
+        $snapshot = $this->snapshot(12, static function (array &$features, array &$products, array &$brands): void {
+            $brands[6]['data']['slug'] = $brands[5]['data']['slug'];
+        });
+        $stats = new ApplyStats();
+        $this->exchange($env, $snapshot, $stats);
+        self::assertSame(1, $stats->conflicts);
+        self::assertCount(11, $env->stub['brands']->rows);
+        self::assertSame(1, count(array_keys(array_column($env->stub['brands']->rows, 'url'), 'brand-6', true)));
+    }
+
     /** @dataProvider batchFailures */
     public function testDatabaseFailureInABatchAbortsTheRun(string $entity, callable $when): void
     {
@@ -346,7 +360,7 @@ final class FastSkipApplyTest extends TestCase
                 ['language' => 'ru', 'name' => 'Насосы', 'slug' => 'nasosy'],
                 ['language' => 'uk', 'name' => 'Насоси', 'slug' => 'nasosy']]]]];
         if ($change !== null) {
-            $change($features, $products);
+            $change($features, $products, $brands);
         }
         $files = [];
         foreach (['categories' => $categories, 'brands' => $brands, 'features' => $features,
