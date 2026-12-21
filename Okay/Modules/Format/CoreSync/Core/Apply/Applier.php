@@ -13,6 +13,7 @@ use Okay\Entities\FeaturesValuesEntity;
 use Okay\Entities\ImagesEntity;
 use Okay\Entities\ProductsEntity;
 use Okay\Entities\VariantsEntity;
+use Okay\Modules\Format\CoreSync\Core\ChangeJournal;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\CategoryV2Validator;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
@@ -221,6 +222,9 @@ class Applier
     /** @var bool манифест V5 full/price_stock несёт variant_old_price 1.0.0: строки вариантов могут нести old_price */
     private $variantOldPrice = false;
 
+    /** @var ChangeJournal|null */
+    private $changeJournal;
+
     public function __construct(
         EntityFactory $entityFactory,
         Settings $settings,
@@ -246,8 +250,10 @@ class Applier
         ?VariantIdentifiersStore $variantIdentifiersStore = null,
         ?CategoryFeatureSettingsResolver $categoryFeatureSettings = null,
         ?FilterSeoSiteReader $categoryFeatureSite = null,
-        ?FeatureValueAliasMerger $featureValueAliasMerger = null
+        ?FeatureValueAliasMerger $featureValueAliasMerger = null,
+        ?ChangeJournal $changeJournal = null
     ) {
+        $this->changeJournal = $changeJournal;
         $this->filterSeoApplier = $filterSeoApplier;
         if ($mediaPreview !== null
             && (!$entityFactory instanceof PreviewEntityFactory || $featureLinkAdoptionTransaction !== null
@@ -2470,6 +2476,10 @@ class Applier
             $this->mediaPreview->setPhase('absent');
         }
         $held = $this->applyAbsent($manifest, $stats, $seenProducts);
+        // Картинки могут идти десятки минут: строки журнала записываются до них.
+        if ($this->changeJournal !== null) {
+            $this->changeJournal->flush();
+        }
 
         if ($this->mediaPreview !== null) {
             $this->mediaPreview->setPhase('media');
@@ -3564,12 +3574,15 @@ class Applier
                     $stats->skipped++;
                     continue;
                 }
+                $changes = $this->variantJournalChanges((int) $variantRow->local_id, $fields, $target);
                 $this->map->updateEntityChecked(
                     $this->variantsEntity, (int) $variantRow->local_id, $fields, 'variant price_stock'
                 );
             } else {
+                $changes = $this->variantJournalChanges((int) $variantRow->local_id, $fields);
                 $this->variantsEntity->update((int) $variantRow->local_id, $fields);
             }
+            $this->journal($changes);
             $this->map->setHash($variantRow, $hash);
             $stats->updated++;
         }
@@ -3635,7 +3648,9 @@ class Applier
             if ($this->map->changedVariantFields($existing[$localVariantId], ['stock' => 0]) === []) {
                 continue;
             }
+            $changes = $this->variantJournalChanges($localVariantId, ['stock' => 0], $existing[$localVariantId]);
             $this->variantsEntity->update($localVariantId, ['stock' => 0]); // явный 0; visible не трогаем
+            $this->journal($changes);
             $existing[$localVariantId] = (object) ['id' => $localVariantId, 'stock' => 0]; // второй ключ карты на тот же вариант не считается
             $stats->stockZeroed++;
             $stats->deactivated++;
@@ -4676,7 +4691,9 @@ class Applier
             $stats->upserted++;
         } else {
             $localId = (int) $row->local_id;
+            $changes = $this->visibilityJournalChange($localId, $fields);
             $this->productsEntity->update($localId, $fields);
+            $this->journal($changes);
             if (!$this->urlMatches($this->productsEntity, $localId, $slug)) {
                 $this->slugMutationError('product', $externalId, $slug, $stats);
 
@@ -4867,7 +4884,9 @@ class Applier
             }
             $checkpoint = $this->map->attachProduct($row, $externalId, $localId, $imageState);
         } else {
+            $changes = $this->visibilityJournalChange($localId, $structural);
             $this->map->updateEntityChecked($this->productsEntity, $localId, $structural, 'product v3');
+            $this->journal($changes);
         }
 
         $expectedUrl = $preservedStructure === null ? $slug : $preservedStructure['url'];
@@ -5525,11 +5544,13 @@ class Applier
                     }
                 }
                 if ($fields !== []) {
+                    $changes = $this->variantJournalChanges($localVariantId, $fields);
                     if ($this->schemaMajor >= 3 || $identifiers !== null) {
                         $this->map->updateEntityChecked($this->variantsEntity, $localVariantId, $fields, 'variant v3');
                     } else {
                         $this->variantsEntity->update($localVariantId, $fields);
                     }
+                    $this->journal($changes);
                 }
             } elseif ($bindCompleted && isset($existingBySku[$fields['sku']])) {
                 $this->missingCompletedBindMapError(Contract::ENTITY_VARIANT, $variantExternal, $stats);
@@ -5539,6 +5560,9 @@ class Applier
                 $localVariantId = $this->schemaMajor >= 3
                     ? $this->map->addEntityChecked($this->variantsEntity, $fields, 'variant v3')
                     : (int) $this->variantsEntity->add($fields);
+                if ($this->changeJournal !== null) {
+                    $this->journal($this->changeJournal->createdVariant($localVariantId, $fields));
+                }
             }
 
             if ($preservedVariant !== null) {
@@ -5569,6 +5593,7 @@ class Applier
             if ($variantExternal !== '' && !isset($snapshotIds[$variantExternal])) {
                 if (isset($selectedLocalVariantIds[(int) $variantRow->id])) { continue; }
                 if ($preserveMappedStock) { continue; }
+                $changes = $this->variantJournalChanges((int) $variantRow->id, ['stock' => 0]);
                 if ($this->schemaMajor >= 3) {
                     $this->map->updateEntityChecked(
                         $this->variantsEntity,
@@ -5579,6 +5604,7 @@ class Applier
                 } else {
                     $this->variantsEntity->update((int) $variantRow->id, ['stock' => 0]);
                 }
+                $this->journal($changes);
                 if ($this->inventoryVariantProducts !== [] && !isset($this->snapshotVariantIds[$variantExternal])) {
                     $this->clearVariantInventory($variantExternal, (int) $variantRow->id);
                 }
@@ -5779,7 +5805,64 @@ class Applier
                 ?? ['rows' => [], 'mrc' => null];
             if ($current !== ['rows' => $rows, 'mrc' => $mrc]) {
                 $this->variantInventoryStore->replace($localVariantId, $scope, $rows, $mrc);
+                if ($this->changeJournal !== null) {
+                    $this->journal($this->changeJournal->inventoryChanges($localVariantId, $current, $rows, $mrc));
+                }
             }
+        }
+    }
+
+    /**
+     * Журнал "было / стало": значения сайта читаются перед записью, поэтому видна и ручная правка,
+     * которую обмен заменил. При выключенном журнале нет ни чтений, ни строк.
+     *
+     * @param object|null $before вариант, уже прочитанный перед этой записью
+     */
+    private function variantJournalChanges(int $variantId, array $fields, $before = null): array
+    {
+        if ($this->changeJournal === null || !$this->changeJournal->isActive()) {
+            return [];
+        }
+
+        return $this->changeJournal->variantChanges(
+            $variantId,
+            $before ?? $this->readBeforeWrite($this->variantsEntity, $variantId),
+            $fields
+        );
+    }
+
+    private function visibilityJournalChange(int $productId, array $fields): array
+    {
+        if (!array_key_exists('visible', $fields) || $this->changeJournal === null || !$this->changeJournal->isActive()) {
+            return [];
+        }
+
+        return $this->changeJournal->visibilityChange(
+            $productId, $this->readBeforeWrite($this->productsEntity, $productId), (int) $fields['visible']
+        );
+    }
+
+    /** Чтение только для журнала: его сбой не должен остановить обмен. */
+    private function readBeforeWrite($entity, int $id): ?object
+    {
+        try {
+            $row = $this->map->findEntityOne($entity, ['id' => $id]);
+
+            return is_object($row) ? $row : null;
+        } catch (\Throwable $e) {
+            // Оборванное чтение оставляет в общей сущности начатый запрос, следующий find() упал бы на нём.
+            if (method_exists($entity, 'flush')) {
+                $entity->flush();
+            }
+
+            return null;
+        }
+    }
+
+    private function journal(array $changes): void
+    {
+        if ($changes !== []) {
+            $this->changeJournal->add($changes);
         }
     }
 
@@ -7069,12 +7152,16 @@ class Applier
         $policy = $decision->policy();
         foreach ($absent as $localId) {
             if ($policy === 'hide') {
+                $changes = $this->visibilityJournalChange((int) $localId, ['visible' => 0]);
                 $this->productsEntity->update($localId, ['visible' => 0]);
+                $this->journal($changes);
             }
             if ($policy !== 'hide' || $this->inventoryVariantProducts !== []) {
                 foreach ($this->variantsEntity->find(['product_id' => $localId]) as $variantRow) {
                     if ($policy !== 'hide') {
+                        $changes = $this->variantJournalChanges((int) $variantRow->id, ['stock' => 0], $variantRow);
                         $this->variantsEntity->update((int) $variantRow->id, ['stock' => 0]);
+                        $this->journal($changes);
                     }
                     $variantExternal = (string) $variantRow->external_id;
                     if ($variantExternal !== '' && $this->inventoryVariantProducts !== []

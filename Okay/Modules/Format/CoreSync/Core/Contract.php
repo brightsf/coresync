@@ -161,6 +161,8 @@ class Contract
     const SETTINGS_SYNC_PRICES_FIELD = 'sync_prices';
     /** Блок "МРЦ, закупка и остатки" на странице товара для сотрудника (1.12.0). */
     const SETTINGS_STAFF_BLOCK_FIELD = 'staff_block';
+    /** Журнал изменений "было / стало" по товарам (1.13.0). */
+    const SETTINGS_CHANGE_JOURNAL_FIELD = 'change_journal';
 
     /**
      * Поле настроек "запуск обмена" (coresync-trigger-module). `cron`: витрина сама опрашивает ядро
@@ -214,6 +216,13 @@ class Contract
     {
         return is_array($rawSettings) && !empty($rawSettings[self::SETTINGS_STAFF_BLOCK_FIELD])
             && (string) $rawSettings[self::SETTINGS_STAFF_BLOCK_FIELD] !== '0';
+    }
+
+    /** Журнал изменений. Отсутствующий ключ = ВЫКЛЮЧЕНО, как у {@see staffBlock()}. @param mixed $rawSettings */
+    public static function changeJournal($rawSettings): bool
+    {
+        return is_array($rawSettings) && !empty($rawSettings[self::SETTINGS_CHANGE_JOURNAL_FIELD])
+            && (string) $rawSettings[self::SETTINGS_CHANGE_JOURNAL_FIELD] !== '0';
     }
 
     /**
