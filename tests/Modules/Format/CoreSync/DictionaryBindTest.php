@@ -2,6 +2,7 @@
 
 namespace Tests\Modules\Format\CoreSync;
 
+use Okay\Core\Languages;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use PHPUnit\Framework\TestCase;
 use Tests\Modules\Format\CoreSync\Support\BuildsApplierEnv;
@@ -497,6 +498,37 @@ class DictionaryBindTest extends TestCase
         $this->assertSame(1, $stats->conflicts);
         $this->assertContains('category cat-x (marker-map mismatch)', $stats->conflictSamples);
         $this->assertCount(0, $env->cat->updateCalls);
+    }
+
+    /**
+     * Метка, записанная связыванием, видна следующей строке брендов: список читается заново.
+     *
+     * @dataProvider brandMaps
+     */
+    public function testBrandMarkerWrittenByBindIsVisibleToTheNextLine(bool $mapped): void
+    {
+        $languages = $this->createMock(Languages::class); // без языка список брендов не кешируется
+        $languages->method('getLangId')->willReturn(1);
+        $env = $this->buildEnv(['UAH' => 7], $languages);
+        $this->activateBind($env);
+        $env->brand->rows[20] = ['id' => 20, 'url' => 'shared', 'coresync_external_id' => null, 'name' => 'Brand'];
+        if ($mapped) {
+            $env->map->add(['entity_type' => Contract::ENTITY_BRAND, 'external_id' => 'first', 'local_id' => 20,
+                'applied_hash' => null, 'image_state' => null]);
+        }
+        $this->gz('brands.ndjson.gz', [$this->brandLine('first', 'shared'), $this->brandLine('second', 'shared')]);
+
+        [$status, $stats] = $this->runApply($env, $this->manifestFor('brands.ndjson.gz'));
+
+        $this->assertSame(Contract::STATUS_BOUND, $status);
+        $this->assertSame('first', $env->brand->rows[20]['coresync_external_id']);
+        $this->assertSame(1, $stats->bound);
+        $this->assertSame(['brand second (marker mismatch)'], $stats->conflictSamples);
+    }
+
+    public function brandMaps(): array
+    {
+        return ['found by slug' => [false], 'already mapped' => [true]];
     }
 
     public function testWrongCategoryParentFailsClosedAfterParentResolved(): void

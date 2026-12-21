@@ -4,8 +4,14 @@ declare(strict_types=1);
 
 namespace Tests\Modules\Format\CoreSync;
 
+use Aura\Sql\ExtendedPdo;
+use Okay\Core\Config;
+use Okay\Core\Database;
 use Okay\Core\EntityFactory;
 use Okay\Core\Languages;
+use Okay\Core\QueryFactory;
+use Okay\Core\QueryFactory\Insert;
+use Okay\Core\QueryFactory\SqlQuery;
 use Okay\Core\Settings;
 use Okay\Entities\BrandsEntity;
 use Okay\Entities\CategoriesEntity;
@@ -16,10 +22,13 @@ use Okay\Entities\ProductsEntity;
 use Okay\Entities\VariantsEntity;
 use Okay\Modules\Format\CoreSync\Core\Apply\Applier;
 use Okay\Modules\Format\CoreSync\Core\Apply\ApplyStats;
+use Okay\Modules\Format\CoreSync\Core\Apply\FeatureValueAliasMerger;
 use Okay\Modules\Format\CoreSync\Core\Apply\FilterSeoRowValidator;
+use Okay\Modules\Format\CoreSync\Core\ChangeJournal;
 use Okay\Modules\Format\CoreSync\Core\Contract;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\CoreSyncException;
 use Okay\Modules\Format\CoreSync\Core\Exceptions\ManifestException;
+use Okay\Modules\Format\CoreSync\Core\FilterSeoCapability;
 use Okay\Modules\Format\CoreSync\Core\NdjsonGzReader;
 use Okay\Modules\Format\CoreSync\Core\ProductContentLanguageCatalog;
 use Okay\Modules\Format\CoreSync\Core\ProductV3Validator;
@@ -266,7 +275,262 @@ final class FastSkipApplyTest extends TestCase
         $this->assertAborts($env, $snapshot, 'feature v5 mapped option target mismatch');
     }
 
+    /** Окно товаров тоже живёт один apply(): невыданная им строка не попадает в следующий прогон. */
+    public function testProductWindowDoesNotOutliveOneApply(): void
+    {
+        $env = $this->environment();
+        $this->apply($env, $this->snapshot(12));
+        $changed = $this->snapshot(12, static function (array &$features, array &$products): void {
+            $products[9]['data']['variants'][0]['price']['amount'] = '777.00';
+        });
+        self::assertSame(1, $this->apply($env, $changed)->updated); // изменённый товар прочитан не из окна
+        $env->stub['products']->rows[$this->localId($env, Contract::ENTITY_PRODUCT, '1010')]['url'] = '';
+        $this->assertAborts($env, $changed, 'v5 mapped product structure target invalid');
+    }
+
+    /** Метка, дописанная неизменённому бренду, видна следующей строке брендов этого же прогона. */
+    public function testMarkerWrittenToASkippedBrandIsVisibleToTheNextBrandLine(): void
+    {
+        $env = $this->environment();
+        $this->apply($env, $this->snapshot(12));
+        $env->stub['brands']->rows[3]['coresync_external_id'] = '';
+        $stats = new ApplyStats();
+        $this->exchange($env, $this->snapshot(12, static function (array &$features, array &$products, array &$brands): void {
+            $brands[] = ['external_id' => '399', 'data' => ['is_active' => true, 'name' => 'Чужой', 'slug' => 'brand-3']];
+        }), $stats);
+        self::assertSame('303', $env->stub['brands']->rows[3]['coresync_external_id']);
+        self::assertSame(['brand 399 (marker mismatch)'], $stats->conflictSamples);
+    }
+
+    /** Адрес, освобождённый переименованием бренда, свободен для следующей строки. */
+    public function testUrlFreedByABrandUpdateIsFreeForTheNextBrandLine(): void
+    {
+        $env = $this->environment();
+        $this->apply($env, $this->snapshot(12));
+        $stats = $this->apply($env, $this->snapshot(12, static function (array &$features, array &$products, array &$brands): void {
+            $brands[2]['data']['slug'] = 'brand-renamed';
+            $brands[] = ['external_id' => '399', 'data' => ['is_active' => true, 'name' => 'Новый', 'slug' => 'brand-3']];
+        }));
+        self::assertSame(0, $stats->conflicts);
+        self::assertSame('brand-3', $env->stub['brands']->rows[$this->localId($env, Contract::ENTITY_BRAND, '399')]['url']);
+    }
+
+    /**
+     * Осиротевшая связь указывает на id, которого в таблице значений нет: первый товар запоминает "строки
+     * нет". Значение текстовой характеристики следующего товара получает этот id и обязано быть видно.
+     */
+    public function testFreeValueCreatedOnAnIdRememberedAsAbsentIsVisible(): void
+    {
+        $env = $this->environment();
+        $text = function (?string $second) {
+            return function (array &$features, array &$products) use ($second): void {
+                $article = $this->feature('attr-article', 'Артикул', []);
+                $article['data']['type'] = 'text';
+                $article['data']['translations'] = []; // служебная характеристика без опций и переводов
+                $features[] = $article;
+                if ($second !== null) {
+                    $products[0]['data']['name'] = 'Товар 1 новый';
+                    $products[0]['data']['translations'][0]['name'] = 'Товар 1 новый';
+                    $products[1]['data']['feature_values'][] = ['feature_external_id' => 'attr-article', 'value' => $second];
+                }
+            };
+        };
+        $this->apply($env, $this->snapshot(12, $text(null)));
+        $next = max(array_keys($env->stub['values']->rows)) + 1;
+        $env->stub['values']->addProductValue($this->localId($env, Contract::ENTITY_PRODUCT, '1001'), $next);
+
+        $stats = $this->apply($env, $this->snapshot(12, $text('АРТ-77')));
+        self::assertSame(2, $stats->updated);
+        self::assertSame('АРТ-77', $env->stub['values']->labelsOf($next)['ru']);
+        self::assertContains($next, $this->links($env, $this->localId($env, Contract::ENTITY_PRODUCT, '1002')));
+    }
+
+    /**
+     * Слияние дублей переносит на оставленное значение перевод удалённого своим SQL. Характеристика
+     * сверяет подписи после слияния и обязана увидеть чужое написание, а не строку до слияния.
+     */
+    public function testLabelMovedByTheAliasMergeIsSeenByTheFeaturePhase(): void
+    {
+        $env = $this->environment();
+        $snapshot = $this->snapshot(12, function (array &$features): void {
+            $features[0]['data']['option_records'][] = $this->option('99001', 'опция 1');
+            $features[0]['data']['options'] = array_column($features[0]['data']['option_records'], 'value');
+        });
+        $this->apply($env, $snapshot);
+        $values = $env->stub['values'];
+        $keep = $this->valueId($env, '101:9001');
+        $drop = 5000;
+        // Дубль прежних версий: у псевдонима своя строка с переводом, у оставленной русского перевода нет.
+        $values->rows[$drop] = ['id' => $drop] + $values->rows[$keep];
+        $values->labels[$drop] = [1 => 'опция 1', 2 => 'опция 1 uk'];
+        $values->labels[$keep] = [2 => 'Опция 1'];
+        foreach ($env->stub['map']->rows as $id => $row) {
+            if ($row['entity_type'] === Contract::ENTITY_FEATURE_VALUE && $row['external_id'] === '101:99001') {
+                $env->stub['map']->rows[$id]['local_id'] = $drop;
+            }
+        }
+        $merger = new \ReflectionProperty(Applier::class, 'featureValueAliasMerger');
+        $merger->setAccessible(true);
+        $merger->setValue($env->applier, $this->aliasMerger($values));
+
+        $this->apply($env, $snapshot);
+        self::assertArrayNotHasKey($drop, $values->rows, 'the duplicate must be merged');
+        self::assertSame($keep, $this->valueId($env, '101:99001'));
+        self::assertSame(['ru' => 'Опция 1', 'uk' => 'Опция 1 uk'], $values->labelsOf($keep));
+    }
+
+    /** Включённый журнал изменений не читает неизменённые товары и ничего о них не пишет. */
+    public function testChangeJournalAddsNoReadsToAReplay(): void
+    {
+        $reads = [];
+        foreach ([false, true] as $journaled) {
+            $env = $this->environment();
+            $this->apply($env, $this->snapshot(12));
+            $journal = $journaled ? $this->activeJournal($env) : null;
+            $env->resetReads();
+            $this->apply($env, $this->snapshot(12));
+            $reads[] = $env->readCounts();
+        }
+        self::assertSame($reads[0], $reads[1]);
+        self::assertSame([], $journal->written);
+    }
+
+    /** "Было" журнала читается из базы перед записью, а не из окна, прочитанного вместе с соседями. */
+    public function testChangeJournalTakesTheValueBeforeFromTheDatabase(): void
+    {
+        $env = $this->environment();
+        $this->apply($env, $this->snapshot(12));
+        $journal = $this->activeJournal($env);
+        $productId = $this->localId($env, Contract::ENTITY_PRODUCT, '1010');
+        $variantId = $this->localId($env, Contract::ENTITY_VARIANT, '2010');
+        $products = $env->stub['products'];
+        $variants = $env->stub['variants'];
+        $edited = false;
+        $env->proxy['products']->onRead = static function (string $method, $filter) use ($products, $variants, $productId, $variantId, &$edited): void {
+            if (!$edited && ($filter['id'] ?? null) === $productId) { // окно соседей уже прочитано, товар 1010 ещё не записан
+                $edited = true;
+                $products->rows[$productId]['visible'] = 0;
+                $variants->rows[$variantId]['price'] = '999.00';
+            }
+        };
+        $this->apply($env, $this->snapshot(12, static function (array &$features, array &$rows): void {
+            $rows[9]['data']['variants'][0]['price']['amount'] = '777.00';
+        }));
+        $env->proxy['products']->onRead = null;
+        self::assertTrue($edited);
+        $changes = array_map(static function (array $row): array {
+            return [$row['kind'], $row['old_value'], $row['new_value']];
+        }, $journal->written);
+        self::assertSame([['visible', '0', '1'], ['price', '999', '777']], $changes);
+    }
+
     // ------------------------------------------------------------------ fixtures
+
+    /** Включённый журнал, строки которого остаются в памяти. */
+    private function activeJournal(object $env): ChangeJournal
+    {
+        $journal = new class extends ChangeJournal {
+            /** @var array<int, array<string, mixed>> */
+            public $written = [];
+
+            public function __construct()
+            {
+            }
+
+            public function add(array $rows): void
+            {
+                $this->written = array_merge($this->written, $rows);
+            }
+        };
+        foreach ([[$journal, ChangeJournal::class, 'active', true], [$env->applier, Applier::class, 'changeJournal', $journal]] as [$target, $class, $name, $value]) {
+            $property = new \ReflectionProperty($class, $name);
+            $property->setAccessible(true);
+            $property->setValue($target, $value);
+        }
+
+        return $journal;
+    }
+
+    /** Настоящее слияние поверх стаба значений: база отвечает на его запросы строками стаба. */
+    private function aliasMerger(LocalizedFeatureValuesStub $values): FeatureValueAliasMerger
+    {
+        $answer = [];
+        $languageRows = static function (array $ids) use ($values): array {
+            $rows = [];
+            foreach ($ids as $id) {
+                foreach ($values->labels[$id] ?? [] as $language => $label) {
+                    $rows[] = (object) ['feature_value_id' => $id, 'lang_id' => $language, 'value' => $label,
+                        'translit' => $values->rows[$id]['translit']];
+                }
+            }
+
+            return $rows;
+        };
+        $database = $this->createMock(Database::class);
+        $database->method('query')->willReturnCallback(static function ($query) use ($values, $languageRows, &$answer): bool {
+            $answer = [];
+            $sql = $query->getStatement();
+            $bind = $query->getBindValues();
+            $ids = $bind['ids'] ?? [];
+            if (preg_match('/^INSERT INTO __lang_features_values$/', $sql)) {
+                $values->labels[(int) $bind['feature_value_id']][(int) $bind['lang_id']] = $bind['value'];
+            } elseif (strpos($sql, 'information_schema.TABLES') !== false) {
+                foreach (['features_values', 'lang_features_values', 'products_features_values', 'format__coresync_map'] as $table) {
+                    $answer[] = (object) ['TABLE_NAME' => 'ok_' . $table, 'ENGINE' => 'InnoDB'];
+                }
+            } elseif (strpos($sql, 'SELECT * FROM __lang_features_values') === 0) {
+                $answer = $languageRows($ids);
+            } elseif (preg_match('/^SELECT id.* FROM __features_values /', $sql)) {
+                foreach (array_intersect($ids, array_keys($values->rows)) as $id) {
+                    $answer[] = (object) ($values->rows[$id] + ['value' => reset($values->labels[$id])]);
+                }
+            } elseif (strpos($sql, 'DELETE FROM __lang_features_values') === 0) {
+                $values->labels = array_diff_key($values->labels, array_flip($ids));
+            } elseif (strpos($sql, 'DELETE FROM __features_values') === 0) {
+                $values->rows = array_diff_key($values->rows, array_flip($ids));
+            } elseif (strpos($sql, '__products_features_values') === false && strpos($sql, '__format__coresync_map') === false) {
+                throw new \LogicException('Unexpected query: ' . $sql);
+            } // на дубль не ссылается ни один товар: связей и их журнала нет
+
+            return true;
+        });
+        $database->method('results')->willReturnCallback(static function () use (&$answer): array {
+            return $answer;
+        });
+        $queries = $this->createMock(QueryFactory::class);
+        $queries->method('newSqlQuery')->willReturnCallback(static function (): SqlQuery {
+            return new SqlQuery();
+        });
+        $queries->method('newInsert')->willReturnCallback(function (): Insert {
+            $insert = $this->createMock(Insert::class);
+            $written = new \stdClass();
+            $insert->method('into')->willReturnCallback(static function ($table) use ($insert, $written) {
+                $written->table = $table;
+
+                return $insert;
+            });
+            $insert->method('cols')->willReturnCallback(static function (array $row) use ($insert, $written) {
+                $written->row = $row;
+
+                return $insert;
+            });
+            $insert->method('getStatement')->willReturnCallback(static function () use ($written): string {
+                return 'INSERT INTO ' . $written->table;
+            });
+            $insert->method('getBindValues')->willReturnCallback(static function () use ($written): array {
+                return $written->row;
+            });
+
+            return $insert;
+        });
+        $pdo = $this->createMock(ExtendedPdo::class);
+        $pdo->method('beginTransaction')->willReturn(true);
+        $pdo->method('commit')->willReturn(true);
+        $config = $this->createMock(Config::class);
+        $config->method('get')->willReturn('ok_');
+
+        return new FeatureValueAliasMerger($database, $queries, $pdo, $config, $this->createMock(FilterSeoCapability::class));
+    }
 
     private function assertAborts(object $env, array $snapshot, string $message): void
     {
@@ -379,7 +643,7 @@ final class FastSkipApplyTest extends TestCase
         return ['schema_version' => '5.0.0', 'snapshot_version' => 1, 'channel_code' => 'site-a', 'language' => 'ru',
             'currency' => 'UAH', 'sync_mode' => 'full', 'absent_policy' => 'out_of_stock',
             'product_content_languages' => ['ru', 'uk'], 'files' => $files,
-            'counts' => ['categories' => 1, 'brands' => $size, 'features' => 2, 'products' => $size,
+            'counts' => ['categories' => 1, 'brands' => count($brands), 'features' => count($features), 'products' => $size,
                 'variants' => $size, 'redirects' => 0]];
     }
 
