@@ -68,6 +68,8 @@ final class MapEntityStub
     public $returnFalseOnPhase;
     /** @var string|null one-shot reserve|attach|finalize exception before mutation */
     public $throwOnPhase;
+    /** @var bool findOne() сравнивает external_id без регистра, как колонка unicode_ci */
+    public $foldCase = false;
 
     /**
      * @param array<string, mixed> $object
@@ -163,7 +165,12 @@ final class MapEntityStub
     public function findOne(array $filter)
     {
         foreach ($this->rows as $row) {
-            if ($this->matches($row, $filter)) {
+            $compared = $row;
+            if ($this->foldCase && isset($row['external_id'], $filter['external_id'])) {
+                $compared['external_id'] = mb_strtolower((string) $row['external_id']);
+                $filter['external_id'] = mb_strtolower((string) $filter['external_id']);
+            }
+            if ($this->matches($compared, $filter)) {
                 return (object) $row;
             }
         }

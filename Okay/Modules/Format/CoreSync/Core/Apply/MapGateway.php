@@ -170,6 +170,21 @@ class MapGateway
     }
 
     /**
+     * Сброс строки, найденной по ключу. База сравнивает external_id без регистра, поэтому строка могла
+     * прийти с другим написанием: в кеше она лежит под своим, перечитать надо оба.
+     *
+     * @param object $row
+     */
+    private function forgetFoundRow(string $entityType, $row, string $externalId): void
+    {
+        $this->forgetRow($entityType, $externalId);
+        $stored = (string) ($row->external_id ?? $externalId);
+        if ($stored !== $externalId) {
+            $this->forgetRow($entityType, $stored);
+        }
+    }
+
+    /**
      * Строка карты из базы, мимо кеша.
      *
      * @return object|null
@@ -387,7 +402,7 @@ class MapGateway
         if ($localId < 1) {
             throw new CoreSyncException('CoreSync apply: product reservation получил некорректный local_id');
         }
-        $this->forgetRow(Contract::ENTITY_PRODUCT, $externalId);
+        $this->forgetFoundRow(Contract::ENTITY_PRODUCT, $reservation, $externalId);
         $result = $this->checkedEntityWrite($this->map, function () use ($reservation, $localId, $imageState) {
             return $this->map->update($reservation->id, [
                 'local_id' => $localId,
@@ -417,7 +432,7 @@ class MapGateway
         string $hash,
         ?string $imageState
     ): object {
-        $this->forgetRow(Contract::ENTITY_PRODUCT, $externalId);
+        $this->forgetFoundRow(Contract::ENTITY_PRODUCT, $checkpoint, $externalId);
         $result = $this->checkedEntityWrite(
             $this->map,
             function () use ($checkpoint, $localId, $hash, $imageState) {
@@ -692,7 +707,7 @@ class MapGateway
         $existing = $this->find($entityType, (string) $externalId);
         if ($existing !== null) {
             if ((int) $existing->local_id !== $localId) {
-                $this->forgetRow($entityType, (string) $externalId);
+                $this->forgetFoundRow($entityType, $existing, (string) $externalId);
                 $this->map->update($existing->id, ['local_id' => $localId]);
             }
             $this->localIdCache[$entityType][(string) $externalId] = $localId;
@@ -852,7 +867,7 @@ class MapGateway
     {
         $row = $this->find(Contract::ENTITY_PRODUCT, $productExternalId);
         if ($row !== null) {
-            $this->forgetRow(Contract::ENTITY_PRODUCT, $productExternalId);
+            $this->forgetFoundRow(Contract::ENTITY_PRODUCT, $row, $productExternalId);
             $this->map->update($row->id, ['image_state' => $state]);
         }
     }

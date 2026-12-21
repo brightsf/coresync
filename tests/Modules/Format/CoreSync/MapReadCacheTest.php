@@ -122,6 +122,50 @@ final class MapReadCacheTest extends TestCase
         self::assertSame(1, $this->map->total());
     }
 
+    /**
+     * База находит строку и по ключу в другом регистре: запись меняет её, а не ключ из вызова.
+     *
+     * @dataProvider writesByAnotherCase
+     */
+    public function testWriteFoundByAnotherCaseRefreshesTheStoredRow(callable $write, string $field, $expected): void
+    {
+        $this->seedMap(Contract::ENTITY_PRODUCT, 'Item-A', 10, null);
+        $this->rows->foldCase = true;
+        self::assertSame(10, (int) $this->gateway->find(Contract::ENTITY_PRODUCT, 'Item-A')->local_id);
+        try {
+            $write($this->gateway, $this->gateway->find(Contract::ENTITY_PRODUCT, 'item-a'));
+        } catch (CoreSyncException $e) {
+            // Проверка после записи требует точный ключ; строка в базе к этому моменту уже изменена.
+            self::assertStringContainsString('checkpoint readback mismatch', $e->getMessage());
+        }
+        self::assertSame($expected, $this->rows->rows[1][$field]);
+        self::assertSame($expected, $this->gateway->find(Contract::ENTITY_PRODUCT, 'Item-A')->$field);
+        self::assertSame($expected, $this->gateway->find(Contract::ENTITY_PRODUCT, 'item-a')->$field);
+    }
+
+    public function writesByAnotherCase(): array
+    {
+        return [
+            'recordBind' => [static function (MapGateway $map): void { $map->recordBind(Contract::ENTITY_PRODUCT, 'item-a', 12); }, 'local_id', 12],
+            'updateImageState' => [static function (MapGateway $map): void { $map->updateImageState('item-a', 'done'); }, 'image_state', 'done'],
+            'attachProduct' => [static function (MapGateway $map, $row): void { $map->attachProduct($row, 'item-a', 14, null); }, 'local_id', 14],
+            'finalizeProduct' => [static function (MapGateway $map, $row): void { $map->finalizeProduct($row, 'item-a', 13, 'new', null); }, 'local_id', 13],
+        ];
+    }
+
+    /** Обратный поиск сразу после смены local_id: строку ещё никто не перечитал по ключу. */
+    public function testReverseLookupSeesTheNewLocalIdWithoutAKeyRead(): void
+    {
+        $this->seedMap(Contract::ENTITY_PRODUCT, '1', 10, 'old');
+        $row = $this->gateway->find(Contract::ENTITY_PRODUCT, '1');
+        $this->gateway->recordUpdate($row, 11, 'new');
+        self::assertSame(['1'], array_column($this->gateway->findByLocalId(Contract::ENTITY_PRODUCT, 11), 'external_id'));
+        self::assertSame([], $this->gateway->findByLocalId(Contract::ENTITY_PRODUCT, 10));
+
+        $this->gateway->recordUpdate($row, 12, 'new');
+        self::assertSame([1 => 12], $this->gateway->allLocalIds(Contract::ENTITY_PRODUCT));
+    }
+
     /** @dataProvider mapWrites */
     public function testEveryMapWriteIsVisibleToTheNextRead(callable $write, ?int $localId, ?string $hash): void
     {
