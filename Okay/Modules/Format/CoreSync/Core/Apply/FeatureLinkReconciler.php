@@ -75,6 +75,7 @@ class FeatureLinkReconciler
             }
         }
 
+        $this->prefetch(array_merge(array_keys($linked), array_values($desired)));
         $desiredSemantics = [];
         foreach ($desired as $valueId) {
             $desiredSemantics[$this->semantic($valueId, true)] = true;
@@ -161,6 +162,20 @@ class FeatureLinkReconciler
         return 'p' . $productId . ':v' . $valueId;
     }
 
+    /** Read the values this product compares in one query per language instead of one per value. */
+    private function prefetch(array $valueIds): void
+    {
+        $previous = (int) $this->languages->getLangId();
+        try {
+            foreach ($this->languageIds as $languageId) {
+                $this->languages->setLangId($languageId);
+                $this->map->prefetchEntityRows($this->values, $valueIds);
+            }
+        } finally {
+            $this->languages->setLangId($previous);
+        }
+    }
+
     /** Identity across declared content languages; unknown baseline links remain unowned. */
     private function semantic(int $valueId, bool $required): ?string
     {
@@ -176,7 +191,7 @@ class FeatureLinkReconciler
         try {
             foreach ($this->languageIds as $language => $languageId) {
                 $this->languages->setLangId($languageId);
-                $row = $this->map->findEntityOne($this->values, ['id' => $valueId]);
+                $row = $this->map->cachedEntityOne($this->values, $valueId);
                 if ($row === false || (int) ($row->id ?? 0) !== $valueId
                     || (int) ($row->feature_id ?? 0) < 1 || (string) ($row->value ?? '') === '') {
                     if ($required) {

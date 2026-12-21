@@ -390,6 +390,7 @@ class Applier
                 $this->featureLifecycleLock->acquire();
                 $lifecycleLockHeld = true;
             }
+            $this->map->enableReadCache($this->languages);
             $this->deletedProducts = $this->deletedLocalTargets($this->map, Contract::ENTITY_PRODUCT, $this->productsEntity);
             $this->deletedVariants = $this->deletedLocalTargets($this->map, Contract::ENTITY_VARIANT, $this->variantsEntity);
             $this->assertDeletedTargetsOwnership();
@@ -457,12 +458,16 @@ class Applier
 
             if ($this->schemaMajor === 5 && $this->featureValueAliasMerger !== null) {
                 if ($isCancelled()) { return Contract::STATUS_CANCELLED; }
-                $repaired = $this->featureValueAliasMerger->merge(
-                    FeatureValueAliasMergePlan::build($this->v5OptionAliases, function (string $type, string $key): ?int {
-                        if ($type === Contract::ENTITY_FEATURE_VALUE && isset($this->v5SplitOptionKeys[$key])) { return null; }
-                        return $this->map->localId($type, $key);
-                    }, $this->v5OptionValueLabels), $this->map
-                );
+                $plan = FeatureValueAliasMergePlan::build($this->v5OptionAliases, function (string $type, string $key): ?int {
+                    if ($type === Contract::ENTITY_FEATURE_VALUE && isset($this->v5SplitOptionKeys[$key])) { return null; }
+                    return $this->map->localId($type, $key);
+                }, $this->v5OptionValueLabels);
+                $repaired = 0;
+                $this->map->withDirectReads(function () use ($plan, &$repaired): void {
+                    $repaired = $this->featureValueAliasMerger->merge($plan, $this->map);
+                });
+                // Слияние пишет значения и их переводы своим SQL, мимо updateEntityChecked().
+                $this->map->forgetEntity($this->featuresValuesEntity);
                 $this->deferAliasRepairGroups($this->featureValueAliasMerger->skippedGroups());
                 foreach ($this->featureValueAliasMerger->warnings() as $warning) { $this->warning($warning); }
                 if ($repaired > 0) { $this->info('CoreSync alias repair: merged groups ' . $repaired); }
@@ -513,6 +518,10 @@ class Applier
             }
             throw $e;
         } finally {
+            if ($this->map !== null) {
+                $this->map->disableReadCache();
+            }
+            $this->mappedProducts = null;
             try {
                 if ($lifecycleLockHeld) {
                     $this->featureLifecycleLock->release();
@@ -1408,7 +1417,7 @@ class Applier
             }
             foreach($mapped as $id=>$keys) {
                 if(count(array_unique(array_values($keys)))<2) { continue; }
-                $physical=$this->map->findEntityOne($this->featuresValuesEntity,['id'=>$id]);
+                $physical=$this->map->cachedEntityOne($this->featuresValuesEntity,$id);
                 if($physical===false) { continue; }
                 $text=FeatureValueIdentity::normalize((string)$physical->value);$keeper=null;
                 foreach($keys as $key=>$normal) {
@@ -1428,6 +1437,7 @@ class Applier
         if($id===null || $id<1) { return [[],[]]; }
         if(method_exists($this->featuresValuesEntity,'noLimit')) { $this->featuresValuesEntity->noLimit(); }
         $rows=$this->map->findEntityRows($this->featuresValuesEntity,['feature_id'=>$id]);
+        $this->map->rememberEntityRows($this->featuresValuesEntity,$rows);
         $reserved=[];$preferred=[];$claims=[];
         foreach($rows as $row) {
             $owners=$this->map->findByLocalId(Contract::ENTITY_FEATURE_VALUE,(int)$row->id);
@@ -1501,7 +1511,7 @@ class Applier
     private function optionTokenCurrent(string $key,int $id): bool
     {
         if(!isset($this->v5OptionTokenOverrides[$key])) { return true; }
-        $row=$this->map->findEntityOne($this->featuresValuesEntity,['id'=>$id]);
+        $row=$this->map->cachedEntityOne($this->featuresValuesEntity,$id);
         return $row!==false && (string)$row->translit===$this->v5OptionTokens[$key];
     }
 
@@ -1675,7 +1685,7 @@ class Applier
                         $valueId = $this->preflightPolicyOption($optionPolicy, $featureId, $optionMap);
                     } elseif ($optionMap !== null) {
                         $valueId = (int) ($optionMap->local_id ?? 0);
-                        $valueRows = $valueId > 0 ? $this->map->findEntityRows($this->featuresValuesEntity, ['id'=>$valueId]) : [];
+                        $valueRows = $valueId > 0 ? $this->map->cachedEntityRows($this->featuresValuesEntity, $valueId) : [];
                         if (count($valueRows) !== 1 || $featureId < 1 || (int) $valueRows[0]->feature_id !== $featureId) {
                             throw new ManifestException('feature v5 mapped option target mismatch');
                         }
@@ -1927,7 +1937,7 @@ class Applier
     private function preflightV5NewOptionGroupTarget(array $policy, int $valueId, int $featureId): void
     {
         if ($valueId === 0) { return; }
-        $row = $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$valueId]);
+        $row = $this->map->cachedEntityOne($this->featuresValuesEntity, $valueId);
         if ($row === false || (int) ($row->feature_id ?? 0) !== $featureId
             || (string) ($row->translit ?? '')
                 !== FeatureValueTranslit::fromValue((string) ($policy['expected_source'][$this->manifestLanguage] ?? ''))) {
@@ -2115,7 +2125,7 @@ class Applier
     private function assertPolicyValueTarget(array $target, array $display): void
     {
         $localId = $target['id'];
-        $row = $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$localId]);
+        $row = $this->map->cachedEntityOne($this->featuresValuesEntity, $localId);
         if ($row === false || (int) $row->id !== $localId
             || (int) $row->feature_id !== $target['feature_id']
             || (string) ($row->translit ?? '') !== $target['translit']) {
@@ -2133,7 +2143,9 @@ class Applier
                     throw new ManifestException('v5 adoption target language missing');
                 }
                 $this->languages->setLangId($this->productContentLanguageIds[$language]);
-                $row = $this->map->findEntityOne($entity, ['id'=>$localId]);
+                $row = $entity === $this->featuresValuesEntity
+                    ? $this->map->cachedEntityOne($entity, $localId)
+                    : $this->map->findEntityOne($entity, ['id'=>$localId]);
                 $actual = $row === false ? null : (string) ($row->$field ?? '');
                 if ($actual !== $before[$language] && $actual !== $display[$language]) {
                     throw new ManifestException('v5 adoption target bilingual label drift');
@@ -2256,7 +2268,7 @@ class Applier
                     if ($this->v5AdoptionPlan->languages() === ['ru']) {
                         $sourceFeature = explode(':', $hold['key'], 2)[0];
                         $localFeature = $this->v5FeaturePlan[$sourceFeature] ?? 0;
-                        $value = $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$id]);
+                        $value = $this->map->cachedEntityOne($this->featuresValuesEntity, $id);
                         if ($localFeature < 1 || $value === false || (int) $value->feature_id !== $localFeature
                             || (string) $value->value !== $hold['expected_value']) {
                             throw new ManifestException('v5 adoption RU-only held target feature or label drift');
@@ -2309,7 +2321,7 @@ class Applier
         );
         foreach ($linked as $existingValueId) {
             if ($existingValueId === $valueId) { continue; }
-            $row = $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$existingValueId]);
+            $row = $this->map->cachedEntityOne($this->featuresValuesEntity, $existingValueId);
             if ($row === false || (int) ($row->feature_id ?? 0) !== $wanted['feature_id']) { continue; }
             $actualNumber = $this->policyComparableNumber((string) ($row->value ?? ''));
             if ($wantedNumber !== null && $actualNumber !== null
@@ -2522,7 +2534,10 @@ class Applier
             return;
         }
         try {
-            $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map, $withProjection);
+            // Посадочные сверяются с живой картой: между чтением и записью стоит API чужого модуля.
+            $this->map->withDirectReads(function () use ($manifest, $stagingDir, $stats, $withProjection): void {
+                $stats->filterSeo = $this->filterSeoApplier->apply($manifest, $stagingDir, $this->map, $withProjection);
+            });
             if ($withProjection && $this->filterSeoApplier->hasFailures()) {
                 throw new ManifestException('Category feature settings were held because filter_seo failed');
             }
@@ -2840,6 +2855,7 @@ class Applier
                 return;
             }
             if ((string) ($local->coresync_external_id ?? '') === '') {
+                $this->map->forgetEntity($entity, $localId);
                 if ($entity->update($localId, ['coresync_external_id' => $externalId]) === false) {
                     $this->dictionaryConflict($stats, $entityType, $externalId, 'marker write failed');
 
@@ -2892,6 +2908,7 @@ class Applier
         $localId = (int) $candidate->id;
         if ((string) ($candidate->coresync_external_id ?? '') === '') {
             // Marker-first: crash до recordBind сходится следующим прогоном через marker lookup.
+            $this->map->forgetEntity($entity, $localId);
             if ($entity->update($localId, ['coresync_external_id' => $externalId]) === false) {
                 $this->dictionaryConflict($stats, $entityType, $externalId, 'marker write failed');
 
@@ -2988,6 +3005,7 @@ class Applier
      * CategoriesEntity не поддерживает произвольные find-фильтры (url/module marker дают пусто),
      * поэтому общий category/brand lookup читает живой iterable без фильтра и сравнивает поле здесь.
      * Строгое === после string-cast сохраняет exact case-sensitive semantics discovery.
+     * Список брендов читается один раз до первой записи бренда: каждая запись ниже его сбрасывает.
      *
      * @param mixed $entity CategoriesEntity|BrandsEntity
      * @return array<int, object>
@@ -2995,7 +3013,7 @@ class Applier
     private function dictionaryRowsByExactField($entity, string $field, string $value): array
     {
         return array_values(array_filter(
-            $entity->find(),
+            $entity === $this->brandsEntity ? $this->map->cachedEntityList($entity) : $entity->find(),
             static function ($row) use ($field, $value): bool {
                 return (string) ($row->{$field} ?? '') === $value;
             }
@@ -3139,6 +3157,7 @@ class Applier
         $localId = (int) $candidate->id;
         if ((string) ($candidate->coresync_external_id ?? '') === '') {
             // Marker-first: crash до recordBind сходится следующим full через marker lookup.
+            $this->map->forgetEntity($entity, $localId);
             if ($entity->update($localId, ['coresync_external_id' => $externalId]) === false) {
                 $this->dictionaryApplyConflict($stats, $entityType, $externalId, 'marker write failed');
 
@@ -4049,6 +4068,7 @@ class Applier
         $decision = $this->map->decide($row, $hash);
         if ($decision === Contract::MAP_SKIP) {
             if ($identity['marker_missing']) {
+                $this->map->forgetEntity($this->brandsEntity, (int) $row->local_id);
                 if ($this->brandsEntity->update((int) $row->local_id, ['coresync_external_id' => $externalId]) === false) {
                     $this->dictionaryApplyConflict($stats, Contract::ENTITY_BRAND, $externalId, 'marker write failed');
 
@@ -4095,6 +4115,7 @@ class Applier
 
         if ($decision === Contract::MAP_CREATE) {
             if ($slug === '' && !$this->generatedUrlFits($fields['name'], $stats, 'brand', $externalId)) { return; }
+            $this->map->forgetEntity($this->brandsEntity);
             $localId = (int) $this->brandsEntity->add($fields);
             if (!$this->urlMatches($this->brandsEntity, $localId, $slug)) {
                 $this->slugMutationError('brand', $externalId, $slug, $stats);
@@ -4108,6 +4129,7 @@ class Applier
         }
 
         $localId = (int) $row->local_id;
+        $this->map->forgetEntity($this->brandsEntity, $localId);
         $this->brandsEntity->update($localId, $fields);
         if (!$this->urlMatches($this->brandsEntity, $localId, $slug)) {
             $this->slugMutationError('brand', $externalId, $slug, $stats);
@@ -4485,7 +4507,9 @@ class Applier
         try {
             foreach ($this->v5AdoptionPlan === null ? ['ru', 'uk'] : $this->v5AdoptionPlan->languages() as $language) {
                 $this->languages->setLangId($this->productContentLanguageIds[$language]);
-                $row = $this->map->findEntityOne($entity, ['id'=>$localId]);
+                $row = $entity === $this->featuresValuesEntity
+                    ? $this->map->cachedEntityOne($entity, $localId)
+                    : $this->map->findEntityOne($entity, ['id'=>$localId]);
                 if ($row === false || (string) $row->$field !== $display[$language]) { return false; }
             }
             return true;
@@ -4721,8 +4745,9 @@ class Applier
                 throw new ManifestException('full variant price hold product bind is missing');
             }
         }
-        $preservedStructure = $this->preservedV5MappedProductStructure($row);
-        if ($row !== null && (string) ($row->applied_hash ?? '') === $hash) {
+        $unchanged = $row !== null && (string) ($row->applied_hash ?? '') === $hash;
+        $preservedStructure = $this->preservedV5MappedProductStructure($row, $unchanged);
+        if ($unchanged) {
             if($this->schemaMajor===5 && $this->productValuesNeedRepair((array)$data['feature_values'])) {
                 $this->reconcileV5ProductValues($externalId,(int)$row->local_id,(array)$data['feature_values'],$stats);
             }
@@ -4925,8 +4950,14 @@ class Applier
         }
     }
 
-    /** @param object|null $mapRow @return array{url:string,main_category_id:mixed,external_id:mixed}|null */
-    private function preservedV5MappedProductStructure($mapRow): ?array
+    /**
+     * Для неизменённого товара это только проверка цели, строки читаются окнами. Изменённый товар
+     * сверяет структуру после записи, поэтому читает её прямо перед записью.
+     *
+     * @param object|null $mapRow
+     * @return array{url:string,main_category_id:mixed,external_id:mixed}|null
+     */
+    private function preservedV5MappedProductStructure($mapRow, bool $unchanged): ?array
     {
         if ($this->schemaMajor !== 5 || $this->v5AdoptionPlan === null
             || !$this->v5AdoptionPlan->preserveMappedProductStructure()
@@ -4935,7 +4966,17 @@ class Applier
         }
         $localId = (int) $mapRow->local_id;
         if ($localId < 1) { return null; } // Native pending-reservation recovery has no physical row yet.
-        $physical = $this->map->findEntityOne($this->productsEntity, ['id'=>$localId]);
+        if ($unchanged && $this->mappedProducts === null) {
+            $this->mappedProducts = new EntityWindowReader(
+                $this->map,
+                $this->productsEntity,
+                array_map('intval', array_filter($this->map->allLocalIds(Contract::ENTITY_PRODUCT))),
+                ['id', 'url', 'main_category_id', 'external_id']
+            );
+        }
+        $physical = $unchanged
+            ? $this->mappedProducts->take($localId)
+            : $this->map->findEntityOne($this->productsEntity, ['id'=>$localId]);
         if ($physical === false || (int) ($physical->id ?? 0) !== $localId
             || !is_string($physical->url ?? null) || $physical->url === ''
             || !property_exists($physical, 'main_category_id')
@@ -5152,7 +5193,7 @@ class Applier
                 $featureId = $this->map->localId(Contract::ENTITY_FEATURE, $featureExternal);
                 $valueId = $this->map->localId(Contract::ENTITY_FEATURE_VALUE, $optionKey);
                 $row = $valueId !== null
-                    ? $this->map->findEntityOne($this->featuresValuesEntity, ['id'=>$valueId])
+                    ? $this->map->cachedEntityOne($this->featuresValuesEntity, $valueId)
                     : false;
                 if ($featureId === null || $row === false || (int) $row->feature_id !== $featureId) {
                     throw new ManifestException('product v5 option map missing or mismatched before link changes');
@@ -5236,6 +5277,9 @@ class Applier
      * insertId): строку успел закоммитить конкурирующий прогон (HTTP против CLI, долг
      * D-CORESYNC-LOCK-PRIVATE-TMP-NOT-SHARED) — повторяем lookup вместо второй вставки.
      */
+    /** @var EntityWindowReader|null товары карты для проверки неизменённых строк, живёт один apply() */
+    private $mappedProducts;
+
     /** Cached per feature/language; URL collisions never imply equal values. */
     private $featureValueIdentityRows = [];
     private $featureValueIdentityIndexes = [];
@@ -5291,6 +5335,7 @@ class Applier
         }
         unset($index); // Do not copy the growing cached dictionary on each insertion.
         $id=(int)$this->featuresValuesEntity->add(['feature_id'=>$featureId,'value'=>$value,'translit'=>$token]);
+        $this->map->forgetEntity($this->featuresValuesEntity,$id);
         if($id>0) {
             $language=$this->languages!==null?(int)$this->languages->getLangId():0;
             $key=$featureId.':'.$language;
@@ -6299,12 +6344,22 @@ class Applier
         }
         $byProduct = $ordered;
         $this->exhaustedFailuresLeft = $this->imageExhaustedReplayBudget;
+        $imageIds = [];
+        foreach ($byProduct as $rows) {
+            foreach ($rows as $imgRow) {
+                if ((int) ($imgRow->image_id ?? 0) > 0) {
+                    $imageIds[] = (int) $imgRow->image_id;
+                }
+            }
+        }
+        $installed = new EntityWindowReader($this->map, $this->imagesEntity, $imageIds, ['id', 'product_id', 'filename']);
 
         foreach ($byProduct as $groupKey => $rows) {
             $localId = (int) $rows[0]->product_local_id;
             $productExternal = $externalOf[$groupKey] ?? '';
             $needsMainRefresh = false;
             $forceCoarseImageFailure = false;
+            $untouched = true; // ни одна строка группы не дошла до скачивания и записи
             if ($isCancelled()) {
                 $this->info('CoreSync images: отмена между товарами');
 
@@ -6338,6 +6393,7 @@ class Applier
                     $stats->imagesExhaustedSkipped++;
                     continue;
                 }
+                $untouched = false;
                 if ($this->mediaPreview !== null) {
                     $oldDisposition = !empty($imgRow->image_id)
                         ? ($this->exclusivelyOwnedInstalledImage($imgRow, $localId) ? 'unlink' : 'retain') : null;
@@ -6525,7 +6581,12 @@ class Applier
             if ($needsMainRefresh) {
                 $this->assignMainImage($localId);
             }
+            if ($untouched) {
+                $this->refreshProductImageState($localId, $productExternal, $forceCoarseImageFailure, $rows, $installed);
+                continue;
+            }
             $this->refreshProductImageState($localId, $productExternal, $forceCoarseImageFailure);
+            $installed->forget();
         }
 
         return Contract::STATUS_APPLIED;
@@ -6799,10 +6860,16 @@ class Applier
         }
     }
 
+    /**
+     * @param array<int, object>|null $rows уже прочитанные строки товара, которых прогон не менял
+     * @param EntityWindowReader|null $installed установленные фото окнами (вместе с $rows)
+     */
     private function refreshProductImageState(
         int $productId,
         string $productExternal,
-        bool $forceFailed = false
+        bool $forceFailed = false,
+        ?array $rows = null,
+        ?EntityWindowReader $installed = null
     ): void
     {
         if ($productExternal === '') {
@@ -6810,7 +6877,7 @@ class Applier
         }
         $anyPending = false;
         $anyFailed = false;
-        $rows = $this->coresyncImagesEntity->find([
+        $rows = $rows ?? $this->coresyncImagesEntity->find([
             'product_local_id' => $productId,
             'product_external_id' => $productExternal,
         ]);
@@ -6824,7 +6891,7 @@ class Applier
             } elseif ($state !== Contract::IMAGE_STATE_DONE
                 || empty($imgRow->image_id)
                 || (string) ($imgRow->filename ?? '') === ''
-                || !$this->installedImageMatches($imgRow, $productId)) {
+                || !$this->installedImageMatches($imgRow, $productId, $installed)) {
                 $anyPending = true;
             }
         }
@@ -6856,9 +6923,11 @@ class Applier
         return true;
     }
 
-    private function installedImageMatches($imgRow, int $productId): bool
+    private function installedImageMatches($imgRow, int $productId, ?EntityWindowReader $installed = null): bool
     {
-        $image = $this->imagesEntity->get((int) $imgRow->image_id);
+        $image = $installed !== null
+            ? $installed->take((int) $imgRow->image_id)
+            : $this->imagesEntity->get((int) $imgRow->image_id);
 
         // Okay Entity::get() на отсутствующей строке возвращает false, не null.
         return is_object($image)
