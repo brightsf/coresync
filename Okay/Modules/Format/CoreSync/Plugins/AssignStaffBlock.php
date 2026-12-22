@@ -9,6 +9,7 @@ use Okay\Modules\Format\CoreSync\Core\StaffBlock;
 /**
  * {coresync_staff_block var=name}: assigns the staff block of the product on the page, or nothing.
  * Customers and managers without the right get no assignment and no query to the inventory store.
+ * A theme may have several places for the block (artaz has two): the first one on the page gets it.
  */
 class AssignStaffBlock extends Func
 {
@@ -16,6 +17,8 @@ class AssignStaffBlock extends Func
 
     private $design;
     private $staffBlock;
+    /** @var array<int, true> products whose block is already on the page */
+    private $shown = [];
 
     public function __construct(Design $design, StaffBlock $staffBlock)
     {
@@ -31,7 +34,8 @@ class AssignStaffBlock extends Func
         $smarty->assign($params['var'], false);
         $product = $this->design->getVar('product');
         $variants = is_object($product) ? array_values((array) ($product->variants ?? [])) : [];
-        if (!$variants) {
+        $productId = (int) ($product->id ?? 0);
+        if (!$variants || isset($this->shown[$productId])) {
             return '';
         }
 
@@ -52,6 +56,7 @@ class AssignStaffBlock extends Func
         if (!headers_sent()) {
             header('Cache-Control: private, no-store, max-age=0');
         }
+        $this->shown[$productId] = true;
         $smarty->assign($params['var'], ['selected' => $selected, 'many' => count($items) > 1, 'variants' => $items]);
 
         return '';

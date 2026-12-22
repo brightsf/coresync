@@ -388,6 +388,44 @@ final class StaffBlockTest extends TestCase
         self::assertSame('coresync_staff_block', $reflection->getDefaultProperties()['tag']);
     }
 
+    /** Тема artaz содержит место вставки дважды (основная колонка и боковая): блок остаётся в первом. */
+    public function testBlockIsShownOncePerProductWhenTheThemeHasSeveralPlaces(): void
+    {
+        $this->seed(11, [$this->row()], self::MRC);
+        $_SESSION['admin'] = 'staff';
+        $product = (object) ['id' => 5, 'variants' => [(object) ['id' => 11, 'name' => 'Малый', 'sku' => 'A']]];
+        $current = $product;
+        $design = $this->createMock(\Okay\Core\Design::class);
+        $design->method('getVar')->willReturnCallback(static function () use (&$current) {
+            return $current;
+        });
+        $plugin = new \Okay\Modules\Format\CoreSync\Plugins\AssignStaffBlock(
+            $design,
+            $this->block([Contract::SETTINGS_STAFF_BLOCK_FIELD => 1])
+        );
+        $smarty = new \Smarty();
+        $dir = sys_get_temp_dir() . '/coresync_staff_' . uniqid('', true);
+        mkdir($dir, 0775, true);
+        $smarty->setCompileDir($dir);
+        $smarty->registerPlugin('function', 'coresync_staff_block', [$plugin, 'run']);
+        $file = 'file:' . $this->moduleDir() . '/design/html/product_staff_block.tpl';
+        try {
+            $first = $smarty->fetch($file);
+            $second = $smarty->fetch($file);
+            $queries = count($this->queries);
+            $current = (object) ['id' => 6, 'variants' => [(object) ['id' => 11, 'name' => 'Малый', 'sku' => 'A']]];
+            $other = $smarty->fetch($file);
+        } finally {
+            unset($_SESSION['admin']);
+            exec('rm -rf ' . escapeshellarg($dir));
+        }
+
+        self::assertSame(1, substr_count($first, 'data-coresync-staff>'));
+        self::assertSame('', $second, 'the second place adds no bytes');
+        self::assertSame(1, $queries, 'the second place asks the store nothing');
+        self::assertSame(1, substr_count($other, 'data-coresync-staff>'), 'another product has its own block');
+    }
+
     public function testAdminInventoryCardIsNotAffected(): void
     {
         $groups = VariantInventory::displayGroups([$this->row()]);
